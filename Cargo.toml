@@ -7,6 +7,7 @@ members = [
     "crates/vesper-render",
     "crates/vesper-daemon",
     "crates/vesper-cli",
+    "crates/vesper-ui",
 ]
 
 [workspace.package]
@@ -22,8 +23,11 @@ bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"] }
 dirs = "6.0"
 embed-resource = "3.0"
+global-hotkey = "0.7"
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "advanced"] }
 pollster = "0.4"
 raw-window-handle = "0.6"
+rfd = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
@@ -31,6 +35,7 @@ tokio = { version = "1.53", features = ["full"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tray-icon = "0.21"
 wgpu = "24.0"
 windows = "0.61"
 windows-core = "0.61"

@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/vesper-protocol",
+    "crates/vesper-host",
+    "crates/vesper-watcher",
+    "crates/vesper-render",
+    "crates/vesper-daemon",
+    "crates/vesper-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Vesper Engine Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+bitflags = { version = "2.9", features = ["serde"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
+dirs = "6.0"
+embed-resource = "3.0"
+pollster = "0.4"
+raw-window-handle = "0.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+wgpu = "24.0"
+windows = "0.61"
+windows-core = "0.61"
+windows-version = "0.1"
+
+vesper-protocol = { path = "crates/vesper-protocol" }
+vesper-host = { path = "crates/vesper-host" }
+vesper-watcher = { path = "crates/vesper-watcher" }
+vesper-render = { path = "crates/vesper-render" }

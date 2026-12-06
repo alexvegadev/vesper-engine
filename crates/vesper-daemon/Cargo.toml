@@ -19,6 +19,7 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 vesper-audio.workspace = true
+vesper-catalog.workspace = true
 vesper-host.workspace = true
 vesper-protocol.workspace = true
 vesper-render.workspace = true

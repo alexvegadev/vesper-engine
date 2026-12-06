@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "vesper-interactive-constellation",
+  "title": "Interactive Constellation",
+  "author": "Vesper Engine Contributors",
+  "description": "Sample interactive HTML5 Canvas particle constellation package for Edge WebView2.",
+  "kind": "web",
+  "entry": "index.html",
+  "fit": "cover",
+  "muted": true,
+  "tags": ["web", "canvas", "interactive", "sample"],
+  "license": "MIT",
+  "accent_hex": "#48A8FF"
+}

@@ -4,6 +4,7 @@ mod library;
 mod monitor_cursor;
 mod screens;
 mod style;
+mod thumbs;
 mod tray;
 mod widgets;
 mod win32_chrome;

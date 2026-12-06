@@ -672,6 +672,40 @@ fn handle_ipc_command(
             }
             Err(msg) => ResponseEnvelope::error("invalid_argument", msg),
         },
+        Request::ApplyImage { path, target, fit } => match state.apply_image(&target, &path, fit) {
+            Ok(updates) => {
+                let resp = apply_renderer_updates(
+                    renderer,
+                    &updates,
+                    format!("applied image '{}' ({fit}) to {} monitor(s)", path, updates.len()),
+                );
+                if let Some(rgb) = renderer.take_video_accent() {
+                    update_active_palette(state, dwm_sync, rgb);
+                }
+                resp
+            }
+            Err(msg) => ResponseEnvelope::error("invalid_argument", msg),
+        },
+        Request::ApplyPackage {
+            package_dir,
+            target,
+        } => match state.apply_package(&target, &package_dir) {
+            Ok((title, updates)) => {
+                let resp = apply_renderer_updates(
+                    renderer,
+                    &updates,
+                    format!("applied package '{title}' to {} monitor(s)", updates.len()),
+                );
+                if let Some(rgb) = renderer
+                    .take_video_accent()
+                    .or_else(|| state.primary_shader_accent())
+                {
+                    update_active_palette(state, dwm_sync, rgb);
+                }
+                resp
+            }
+            Err(msg) => ResponseEnvelope::error("invalid_argument", msg),
+        },
         Request::Next { target } => match state.next_shader(&target) {
             Ok(updates) => {
                 let summary = updates

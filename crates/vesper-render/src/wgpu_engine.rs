@@ -116,6 +116,14 @@ struct SharedVideoStream {
     has_frame: bool,
 }
 
+struct SharedImageTexture {
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    texture_bind_group: wgpu::BindGroup,
+    accent_rgb: [u8; 3],
+}
+
 struct MonitorSurface {
     monitor_id: MonitorId,
     hwnd_raw: isize,
@@ -147,6 +155,7 @@ pub struct WgpuShaderBackend {
     video_sampler: wgpu::Sampler,
     video_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     videos: HashMap<String, SharedVideoStream>,
+    images: HashMap<String, SharedImageTexture>,
     webview: WebView2Manager,
     surfaces: Vec<MonitorSurface>,
     reactive_input: ReactiveFrameInput,
@@ -300,6 +309,7 @@ impl WgpuShaderBackend {
             video_sampler,
             video_pipelines: HashMap::new(),
             videos: HashMap::new(),
+            images: HashMap::new(),
             webview: WebView2Manager::start(),
             surfaces: Vec::new(),
             reactive_input: ReactiveFrameInput::default(),
@@ -350,6 +360,7 @@ impl WgpuShaderBackend {
         self.webview.detach_all();
         self.surfaces.clear();
         self.videos.clear();
+        self.images.clear();
     }
 
     /// Rebuild all surfaces from a new set of monitor HWNDs while reusing the existing GPU device & pipelines.
@@ -411,6 +422,12 @@ impl WgpuShaderBackend {
             }
             WallpaperSource::Web { url, .. } => {
                 let _ = normalize_web_wallpaper_url(url)?;
+            }
+            WallpaperSource::Image { path, .. } => {
+                for format in formats {
+                    self.ensure_video_pipeline(format);
+                }
+                self.ensure_image_texture(path)?;
             }
         }
 
@@ -571,6 +588,24 @@ impl WgpuShaderBackend {
                     }
                 }
             },
+            WallpaperSource::Image { path, .. } => {
+                self.ensure_video_pipeline(format);
+                match self.ensure_image_texture(path) {
+                    Ok(()) => spec.source.clone(),
+                    Err(err) => {
+                        warn!(
+                            monitor = %spec.monitor_id,
+                            path = %path,
+                            error = %err,
+                            "saved image wallpaper unavailable; falling back to default shader"
+                        );
+                        self.ensure_shader_pipeline(DEFAULT_SHADER_ID, format)?;
+                        WallpaperSource::Shader {
+                            id: DEFAULT_SHADER_ID.to_string(),
+                        }
+                    }
+                }
+            }
             _ => {
                 self.ensure_shader_pipeline(DEFAULT_SHADER_ID, format)?;
                 WallpaperSource::Shader {
@@ -796,17 +831,88 @@ impl WgpuShaderBackend {
         Ok(())
     }
 
+    fn ensure_image_texture(&mut self, path: &str) -> Result<(), RenderError> {
+        if let Some(img) = self.images.get(path) {
+            self.latest_video_accent = Some(img.accent_rgb);
+            return Ok(());
+        }
+
+        let decoded = image::open(path).map_err(|err| RenderError::ImageLoad {
+            path: path.to_string(),
+            reason: err.to_string(),
+        })?;
+        let rgba = decoded.to_rgba8();
+        let (width, height) = rgba.dimensions();
+
+        // Convert RGBA -> BGRA so we reuse our existing Bgra8UnormSrgb textured quad pipeline.
+        let mut bgra = rgba.into_raw();
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+
+        let accent_rgb = extract_dominant_accent_bgra(&bgra, width, height);
+        let (texture, texture_bind_group) = create_video_texture_resources(
+            &self.device,
+            &self.video_texture_bgl,
+            &self.video_sampler,
+            width,
+            height,
+        );
+
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bgra,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.latest_video_accent = Some(accent_rgb);
+        self.images.insert(
+            path.to_string(),
+            SharedImageTexture {
+                width,
+                height,
+                _texture: texture,
+                texture_bind_group,
+                accent_rgb,
+            },
+        );
+        Ok(())
+    }
+
     fn prune_unused_videos(&mut self) {
-        let active_paths: HashSet<String> = self
+        let active_video_paths: HashSet<String> = self
             .surfaces
             .iter()
             .filter_map(|s| match &s.source {
                 WallpaperSource::Video { path, .. } => Some(path.clone()),
-                WallpaperSource::Shader { .. } | WallpaperSource::Web { .. } => None,
+                _ => None,
             })
             .collect();
+        self.videos.retain(|path, _| active_video_paths.contains(path));
 
-        self.videos.retain(|path, _| active_paths.contains(path));
+        let active_image_paths: HashSet<String> = self
+            .surfaces
+            .iter()
+            .filter_map(|s| match &s.source {
+                WallpaperSource::Image { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        self.images.retain(|path, _| active_image_paths.contains(path));
     }
 
     fn poll_video_streams(&mut self) -> usize {
@@ -883,9 +989,11 @@ impl RenderBackend for WgpuShaderBackend {
             .surfaces
             .iter()
             .any(|s| matches!(s.source, WallpaperSource::Web { .. }));
-        if has_web && self.videos.is_empty() {
+        if has_web && self.videos.is_empty() && self.images.is_empty() {
             "webview2"
-        } else if has_web || !self.videos.is_empty() {
+        } else if !self.images.is_empty() && self.videos.is_empty() && !has_web {
+            "wgpu-image"
+        } else if has_web || !self.videos.is_empty() || !self.images.is_empty() {
             "wgpu-composite"
         } else {
             "wgpu-shader"
@@ -1084,6 +1192,48 @@ impl RenderBackend for WgpuShaderBackend {
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, &ms.video_uniform_bind_group, &[]);
                         pass.set_bind_group(1, &stream.texture_bind_group, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+                WallpaperSource::Image { path, fit } => {
+                    if let (Some(pipeline), Some(img)) = (
+                        self.video_pipelines.get(&ms.config.format),
+                        self.images.get(path),
+                    ) {
+                        let fit_mode = match fit {
+                            VideoFit::Cover => 0,
+                            VideoFit::Contain => 1,
+                            VideoFit::Stretch => 2,
+                        };
+                        let uniforms = VideoQuadUniforms {
+                            surface_size: [ms.config.width as f32, ms.config.height as f32],
+                            video_size: [img.width as f32, img.height as f32],
+                            fit_mode,
+                            _pad: [0; 3],
+                        };
+                        self.queue.write_buffer(
+                            &ms.video_uniform_buffer,
+                            0,
+                            bytemuck::bytes_of(&uniforms),
+                        );
+
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("vesper-image-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &ms.video_uniform_bind_group, &[]);
+                        pass.set_bind_group(1, &img.texture_bind_group, &[]);
                         pass.draw(0..3, 0..1);
                     }
                 }

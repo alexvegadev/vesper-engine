@@ -20,6 +20,7 @@ pub enum LibraryFilter {
     Favorites,
     Shaders,
     Videos,
+    Images,
     Web,
 }
 
@@ -35,6 +36,9 @@ pub struct LibraryItem {
     /// Accent RGB swatch displayed on the library card and Quick Switcher row.
     pub accent_rgb: [u8; 3],
     pub added_epoch_secs: u64,
+    /// Optional local preview image path (e.g. `assets/preview.jpg` for downloaded video packages).
+    #[serde(default)]
+    pub preview_path: Option<String>,
 }
 
 impl LibraryItem {
@@ -46,12 +50,34 @@ impl LibraryItem {
         matches!(self.source, WallpaperSource::Web { .. })
     }
 
+    pub fn is_image(&self) -> bool {
+        matches!(self.source, WallpaperSource::Image { .. })
+    }
+
     pub fn kind_badge(&self) -> &'static str {
         match self.source {
             WallpaperSource::Shader { .. } => "WGSL SHADER",
-            WallpaperSource::Video { .. } => "D3D11VA VIDEO",
-            WallpaperSource::Web { .. } => "WEBVIEW2 HTML",
+            WallpaperSource::Video { .. } => "LIVE VIDEO",
+            WallpaperSource::Web { .. } => "WEBVIEW2",
+            WallpaperSource::Image { .. } => "UHD IMAGE",
         }
+    }
+
+    /// Resolve a local image file to display as this card's visual thumbnail, if available.
+    pub fn thumbnail_source_path(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.preview_path {
+            let pb = PathBuf::from(p);
+            if pb.exists() {
+                return Some(pb);
+            }
+        }
+        if let WallpaperSource::Image { path, .. } = &self.source {
+            let pb = PathBuf::from(path);
+            if pb.exists() {
+                return Some(pb);
+            }
+        }
+        None
     }
 }
 
@@ -154,7 +180,7 @@ impl LocalLibrary {
         let item = LibraryItem {
             id,
             title,
-            subtitle: format!("{ext} · {}", normalized),
+            subtitle: format!("{ext} | {}", normalized),
             source: WallpaperSource::Video {
                 path: normalized,
                 fit,
@@ -164,6 +190,7 @@ impl LocalLibrary {
             builtin: false,
             accent_rgb: pick_video_accent(self.items.len()),
             added_epoch_secs: now_epoch_secs(),
+            preview_path: None,
         };
         self.items.push(item.clone());
         Some(item)
@@ -184,7 +211,7 @@ impl LocalLibrary {
         let item = LibraryItem {
             id,
             title,
-            subtitle: format!("HTML/WebGL · {normalized}"),
+            subtitle: format!("HTML/WebGL | {normalized}"),
             source: WallpaperSource::Web {
                 url: normalized,
                 muted: true,
@@ -193,9 +220,48 @@ impl LocalLibrary {
             builtin: false,
             accent_rgb: [72, 168, 255],
             added_epoch_secs: now_epoch_secs(),
+            preview_path: None,
         };
         self.items.push(item.clone());
         Some(item)
+    }
+
+    /// Register a downloaded `project.json` wallpaper package into the local library.
+    pub fn upsert_package(
+        &mut self,
+        pkg: &vesper_catalog::InstalledPackage,
+        accent_rgb: [u8; 3],
+    ) -> LibraryItem {
+        let id = format!("pkg:{}", pkg.manifest.id);
+        let preview_path = pkg
+            .manifest
+            .preview
+            .as_ref()
+            .map(|rel| normalize_path_string(&pkg.root_dir.join(rel)));
+        let item = LibraryItem {
+            id: id.clone(),
+            title: pkg.manifest.title.clone(),
+            subtitle: if pkg.manifest.author.is_empty() {
+                pkg.manifest.description.clone()
+            } else {
+                format!("{} | {}", pkg.manifest.description, pkg.manifest.author)
+            },
+            source: pkg.source.clone(),
+            favorite: false,
+            builtin: false,
+            accent_rgb,
+            added_epoch_secs: now_epoch_secs(),
+            preview_path,
+        };
+        if let Some(existing) = self.items.iter_mut().find(|i| i.id == id) {
+            existing.source = item.source.clone();
+            existing.title = item.title.clone();
+            existing.subtitle = item.subtitle.clone();
+            existing.preview_path = item.preview_path.clone();
+            return existing.clone();
+        }
+        self.items.push(item.clone());
+        item
     }
 
     /// Scan a directory (1 level deep) and import all supported video files.
@@ -246,8 +312,9 @@ impl LocalLibrary {
             .filter(|item| match filter {
                 LibraryFilter::All => true,
                 LibraryFilter::Favorites => item.favorite,
-                LibraryFilter::Shaders => !item.is_video() && !item.is_web(),
+                LibraryFilter::Shaders => !item.is_video() && !item.is_web() && !item.is_image(),
                 LibraryFilter::Videos => item.is_video(),
+                LibraryFilter::Images => item.is_image(),
                 LibraryFilter::Web => item.is_web(),
             })
             .filter(|item| {
@@ -319,6 +386,7 @@ fn default_builtin_items() -> Vec<LibraryItem> {
             builtin: true,
             accent_rgb: [28, 214, 173],
             added_epoch_secs: 0,
+            preview_path: None,
         },
         LibraryItem {
             id: "shader:vesper-waves".into(),
@@ -331,6 +399,7 @@ fn default_builtin_items() -> Vec<LibraryItem> {
             builtin: true,
             accent_rgb: [99, 134, 255],
             added_epoch_secs: 0,
+            preview_path: None,
         },
         LibraryItem {
             id: "shader:vesper-dusk".into(),
@@ -343,6 +412,7 @@ fn default_builtin_items() -> Vec<LibraryItem> {
             builtin: true,
             accent_rgb: [240, 118, 76],
             added_epoch_secs: 0,
+            preview_path: None,
         },
         LibraryItem {
             id: "shader:vesper-spectrum".into(),
@@ -355,6 +425,7 @@ fn default_builtin_items() -> Vec<LibraryItem> {
             builtin: true,
             accent_rgb: [168, 98, 255],
             added_epoch_secs: 0,
+            preview_path: None,
         },
     ]
 }

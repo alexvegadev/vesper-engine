@@ -1,0 +1,59 @@
+<!-- Vesper Engine — WiX Toolset v4 MSI Installer Definition -->
+<!-- Build with: wix build installer\vesper-engine.wxs -d Version=0.1.0 -o dist\vesper-engine-0.1.0-x64.msi -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Vesper Engine"
+    Manufacturer="Vesper Engine Contributors"
+    Version="$(var.Version)"
+    UpgradeCode="C8F5C41D-7E4A-4B0F-B8A1-4E5B397A92D4"
+    Scope="perUser">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Vesper Engine is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="VesperEngine" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Vesper Engine" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="VesperBinaries" Directory="INSTALLFOLDER">
+      <Component Id="VesperDaemonExe" Guid="9A11E901-01A4-4821-A0E2-43A2F01D7701">
+        <File Source="target\release\vesper-daemon.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="VesperCliExe" Guid="9A11E901-01A4-4821-A0E2-43A2F01D7702">
+        <File Source="target\release\vesper-cli.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="VesperUiExe" Guid="9A11E901-01A4-4821-A0E2-43A2F01D7703">
+        <File Source="target\release\vesper-ui.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcuts" Directory="ApplicationProgramsFolder" Guid="9A11E901-01A4-4821-A0E2-43A2F01D7704">
+      <Shortcut
+        Id="VesperUiShortcut"
+        Name="Vesper Engine"
+        Description="Launch Vesper Engine Control Center"
+        Target="[INSTALLFOLDER]vesper-ui.exe"
+        WorkingDirectory="INSTALLFOLDER" />
+      <Shortcut
+        Id="VesperHudShortcut"
+        Name="Vesper Quick Switcher"
+        Description="Open Vesper Floating Quick Switcher HUD"
+        Target="[INSTALLFOLDER]vesper-ui.exe"
+        Arguments="--hud"
+        WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="CleanStartMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\VesperEngine" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="Vesper Engine" Level="1">
+      <ComponentGroupRef Id="VesperBinaries" />
+      <ComponentRef Id="StartMenuShortcuts" />
+    </Feature>
+  </Package>
+</Wix>

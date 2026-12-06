@@ -1,10 +1,10 @@
 use std::fmt;
 
 use iced::widget::{
-    Space, button, column, container, horizontal_rule, pick_list, progress_bar, row, scrollable,
-    slider, text, toggler,
+    Space, button, column, container, pick_list, progress_bar, row, scrollable, slider, text,
+    toggler,
 };
-use iced::{Alignment, Element, Length, Padding};
+use iced::{Alignment, Color, Element, Length, Padding};
 use vesper_protocol::{BatteryPolicy, DaemonStatus, VideoFit};
 
 use crate::app::Message;
@@ -102,6 +102,7 @@ pub fn view<'a>(
     video_fit: VideoFit,
     fps_slider: u32,
     volume_slider: u8,
+    update_status: &'a str,
 ) -> Element<'a, Message> {
     let policy = status
         .map(|s| s.watcher.policy.clone())
@@ -111,25 +112,41 @@ pub fn view<'a>(
     let target_fps = status.map(|s| s.target_fps).unwrap_or(fps_slider).max(1);
     let fps_ratio = (measured_fps / target_fps as f32).clamp(0.0, 1.0) * 100.0;
 
-    // 1. Performance & Playback Card (uses slider.on_release so dragging is 100% smooth & lag-free!)
+    let hero = column![
+        text("Settings").size(22).font(style::font_bold()),
+        text("Performance, Win32 Watcher automation, WASAPI audio reactivity, and appearance")
+            .size(12)
+            .style(style::muted_text),
+    ]
+    .spacing(2);
+
+    // 1. Performance & Playback Card
     let perf_card = container(
         column![
             row![
-                text("Performance & Video Playback").size(16),
+                text("Performance & Video Playback")
+                    .size(15)
+                    .font(style::font_semibold()),
                 Space::with_width(Length::Fill),
-                text(format!("Live: {measured_fps:.1} / {target_fps} FPS"))
-                    .size(12)
-                    .style(style::primary_text),
+                container(
+                    text(format!("{measured_fps:.1} / {target_fps} FPS"))
+                        .size(11)
+                        .font(style::font_semibold())
+                        .style(style::primary_text)
+                )
+                .padding(Padding::from([3, 10]))
+                .style(style::pill(Color::from_rgb(0.16, 0.88, 0.70))),
             ]
             .align_y(Alignment::Center),
             progress_bar(0.0..=100.0, fps_ratio)
-                .height(Length::Fixed(6.0))
+                .height(Length::Fixed(5.0))
                 .style(style::clean_progress_bar),
             Space::with_height(4),
             row![
                 text(format!("Target Frame Rate: {fps_slider} FPS"))
                     .size(13)
-                    .width(Length::Fixed(210.0)),
+                    .font(style::font_medium())
+                    .width(Length::Fixed(220.0)),
                 slider(15..=120, fps_slider, Message::FpsSliding)
                     .on_release(Message::FpsCommit)
                     .style(style::clean_slider),
@@ -139,7 +156,8 @@ pub fn view<'a>(
             row![
                 text(format!("Video Volume: {volume_slider}%"))
                     .size(13)
-                    .width(Length::Fixed(210.0)),
+                    .font(style::font_medium())
+                    .width(Length::Fixed(220.0)),
                 slider(0..=100, volume_slider, Message::VolumeSliding)
                     .on_release(Message::VolumeCommit)
                     .style(style::clean_slider),
@@ -154,7 +172,8 @@ pub fn view<'a>(
             row![
                 text("Video Scaling Mode")
                     .size(13)
-                    .width(Length::Fixed(210.0)),
+                    .font(style::font_medium())
+                    .width(Length::Fixed(220.0)),
                 pick_list(
                     VideoFitOption::ALL,
                     Some(VideoFitOption::from_fit(video_fit)),
@@ -166,9 +185,9 @@ pub fn view<'a>(
             .spacing(12)
             .align_y(Alignment::Center),
         ]
-        .spacing(12),
+        .spacing(13),
     )
-    .padding(18)
+    .padding(20)
     .width(Length::Fill)
     .style(style::card(false));
 
@@ -186,20 +205,21 @@ pub fn view<'a>(
             .fullscreen_source
             .as_deref()
             .unwrap_or("none");
-        format!("Live signals: {power} · Fullscreen: {fs} · Locked: {}", s.watcher.session_locked)
+        format!(
+            "Live signals: {power} | Fullscreen: {fs} | Locked: {}",
+            s.watcher.session_locked
+        )
     } else {
         "Watcher telemetry available when vesper-daemon is running.".into()
     };
 
     let watcher_card = container(
         column![
-            text("Win32 Resource Watcher").size(16),
-            text(watcher_summary)
-                .size(12)
-                .style(|t| iced::widget::text::Style {
-                    color: Some(style::muted_text_color(t)),
-                }),
-            horizontal_rule(1),
+            text("Win32 Resource Watcher")
+                .size(15)
+                .font(style::font_semibold()),
+            text(watcher_summary).size(12).style(style::muted_text),
+            Space::with_height(2),
             toggler(policy.pause_on_fullscreen)
                 .label("Auto-pause immediately when a fullscreen or borderless game is active")
                 .on_toggle(Message::TogglePauseOnFullscreen)
@@ -218,21 +238,22 @@ pub fn view<'a>(
             row![
                 text("Battery Behavior")
                     .size(13)
-                    .width(Length::Fixed(210.0)),
+                    .font(style::font_medium())
+                    .width(Length::Fixed(220.0)),
                 pick_list(
                     BatteryPolicyOption::ALL,
                     Some(BatteryPolicyOption::from_policy(policy.battery_policy)),
                     |opt| Message::SetBatteryPolicy(opt.to_policy()),
                 )
                 .style(style::clean_pick_list)
-                .width(Length::Fixed(310.0)),
+                .width(Length::Fixed(320.0)),
             ]
             .spacing(12)
             .align_y(Alignment::Center),
         ]
         .spacing(12),
     )
-    .padding(18)
+    .padding(20)
     .width(Length::Fill)
     .style(style::card(false));
 
@@ -241,41 +262,54 @@ pub fn view<'a>(
         .map(|s| s.audio.policy.clone())
         .unwrap_or_default();
     let audio_level_pct = status.map(|s| s.audio.level * 100.0).unwrap_or(0.0);
-    let audio_telemetry = if let Some(s) = status {
-        let ext = s
-            .audio
-            .external_audio_app
-            .as_deref()
-            .unwrap_or("none");
-        format!(
-            "WASAPI loopback: {} · Bass {:.0}% · Mid {:.0}% · Treble {:.0}% · External audio: {ext}{}",
-            if s.audio.loopback_active { "active" } else { "idle" },
-            s.audio.bass * 100.0,
-            s.audio.mid * 100.0,
-            s.audio.treble * 100.0,
-            if s.audio.auto_muted { " (auto-muted)" } else { "" }
-        )
-    } else {
-        "Start vesper-daemon to view real-time WASAPI audio telemetry.".into()
-    };
+    let bass_pct = status.map(|s| s.audio.bass * 100.0).unwrap_or(0.0);
+    let mid_pct = status.map(|s| s.audio.mid * 100.0).unwrap_or(0.0);
+    let treble_pct = status.map(|s| s.audio.treble * 100.0).unwrap_or(0.0);
+    let ext_audio = status
+        .and_then(|s| s.audio.external_audio_app.as_deref())
+        .unwrap_or("none");
 
     let audio_card = container(
         column![
             row![
-                text("WASAPI Audio Reactivity & Auto-Mute").size(16),
+                text("WASAPI Audio Reactivity & Auto-Mute")
+                    .size(15)
+                    .font(style::font_semibold()),
                 Space::with_width(Length::Fill),
-                text(format!("Level: {audio_level_pct:.0}%"))
-                    .size(12)
-                    .style(style::primary_text),
+                text(format!("Peak {audio_level_pct:.0}% | External: {ext_audio}"))
+                    .size(11)
+                    .style(style::muted_text),
             ]
             .align_y(Alignment::Center),
-            progress_bar(0.0..=100.0, audio_level_pct)
-                .height(Length::Fixed(6.0))
-                .style(style::clean_progress_bar),
-            text(audio_telemetry).size(12).style(style::muted_text),
-            horizontal_rule(1),
+            row![
+                column![
+                    text(format!("Bass {bass_pct:.0}%")).size(10).style(style::muted_text),
+                    progress_bar(0.0..=100.0, bass_pct)
+                        .height(Length::Fixed(5.0))
+                        .style(style::clean_progress_bar),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                column![
+                    text(format!("Mid {mid_pct:.0}%")).size(10).style(style::muted_text),
+                    progress_bar(0.0..=100.0, mid_pct)
+                        .height(Length::Fixed(5.0))
+                        .style(style::clean_progress_bar),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                column![
+                    text(format!("Treble {treble_pct:.0}%")).size(10).style(style::muted_text),
+                    progress_bar(0.0..=100.0, treble_pct)
+                        .height(Length::Fixed(5.0))
+                        .style(style::clean_progress_bar),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            ]
+            .spacing(12),
             toggler(audio_policy.loopback_enabled)
-                .label("Enable WASAPI loopback + FFT capture for audio-reactive shaders")
+                .label("Enable WASAPI loopback + 16-band FFT capture for audio-reactive shaders")
                 .on_toggle(Message::ToggleAudioLoopback)
                 .style(style::clean_toggler)
                 .size(18),
@@ -285,9 +319,9 @@ pub fn view<'a>(
                 .style(style::clean_toggler)
                 .size(18),
         ]
-        .spacing(11),
+        .spacing(12),
     )
-    .padding(18)
+    .padding(20)
     .width(Length::Fill)
     .style(style::card(false));
 
@@ -296,30 +330,25 @@ pub fn view<'a>(
     let auto_theme_dwm = status
         .map(|s| s.theme_policy.auto_theme_dwm)
         .unwrap_or(false);
-    let accent_color = iced::Color::from_rgb8(
+    let accent_color = Color::from_rgb8(
         palette.accent_rgb[0],
         palette.accent_rgb[1],
         palette.accent_rgb[2],
     );
-    let palette_swatch = container(Space::new(28, 28)).style(move |_t| container::Style {
-        background: Some(iced::Background::Color(accent_color)),
-        border: iced::Border {
-            color: iced::Color::from_rgba(1.0, 1.0, 1.0, 0.35),
-            width: 1.0,
-            radius: iced::border::Radius::new(8.0),
-        },
-        ..Default::default()
-    });
 
     let appearance_card = container(
         column![
-            text("Appearance, WCAG Auto-Theming & Daemon").size(16),
+            text("Appearance, WCAG Auto-Theming & System")
+                .size(15)
+                .font(style::font_semibold()),
             row![
-                palette_swatch,
+                container(Space::new(30, 30)).style(style::swatch_box(accent_color)),
                 column![
-                    text(format!("Extracted Accent: {}", palette.accent_hex)).size(13),
+                    text(format!("Extracted Wallpaper Accent: {}", palette.accent_hex))
+                        .size(13)
+                        .font(style::font_medium()),
                     text(format!(
-                        "WCAG 2.1 Contrast — Dark: {:.1}:1 ({}) · Light: {:.1}:1 ({}) · DWM Sync: {}",
+                        "WCAG 2.1 Dark {:.1}:1 ({}) | Light {:.1}:1 ({}) | DWM Sync: {}",
                         palette.contrast_on_dark,
                         if palette.wcag_aa_dark { "AA Pass" } else { "Low" },
                         palette.contrast_on_light,
@@ -334,15 +363,15 @@ pub fn view<'a>(
             .spacing(12)
             .align_y(Alignment::Center),
             toggler(auto_theme_dwm)
-                .label("Sync WCAG accent to Windows DWM (restores original accent on exit)")
+                .label("Sync WCAG accent to Windows DWM (restores original color on disable/exit)")
                 .on_toggle(Message::ToggleAutoThemeDwm)
                 .style(style::clean_toggler)
                 .size(18),
-            horizontal_rule(1),
             row![
                 text("Interface Theme")
                     .size(13)
-                    .width(Length::Fixed(210.0)),
+                    .font(style::font_medium())
+                    .width(Length::Fixed(220.0)),
                 pick_list(
                     AppThemeChoice::ALL,
                     Some(theme_choice),
@@ -354,39 +383,49 @@ pub fn view<'a>(
             .spacing(12)
             .align_y(Alignment::Center),
             text(format!(
-                "Quick Switcher Hotkey: {hotkey_label} · Named Pipe: \\\\.\\pipe\\{pipe_name}"
+                "Hotkey: {hotkey_label} | Pipe: \\\\.\\pipe\\{pipe_name} | v{} | {update_status}",
+                env!("CARGO_PKG_VERSION")
             ))
-            .size(12)
+            .size(11)
             .style(style::muted_text),
             row![
-                button(text("Start Daemon").size(13))
+                button(text("Start Daemon").size(12).font(style::font_semibold()))
                     .padding(Padding::from([8, 16]))
                     .style(style::primary_button)
                     .on_press(Message::StartDaemon),
-                button(text("Stop Background Daemon").size(13))
-                    .padding(Padding::from([8, 16]))
+                button(text("Check for Updates").size(12).font(style::font_medium()))
+                    .padding(Padding::from([8, 15]))
+                    .style(style::subtle_button)
+                    .on_press(Message::CheckForUpdates),
+                button(text("Stop Daemon").size(12).font(style::font_medium()))
+                    .padding(Padding::from([8, 15]))
                     .style(style::danger_subtle_button)
                     .on_press(Message::StopDaemon),
             ]
             .spacing(10),
         ]
-        .spacing(12),
+        .spacing(13),
     )
-    .padding(18)
+    .padding(20)
     .width(Length::Fill)
     .style(style::card(false));
 
-    scrollable(
-        column![perf_card, watcher_card, audio_card, appearance_card]
-            .spacing(14)
-            .padding(Padding {
-                top: 2.0,
-                right: 10.0,
-                bottom: 20.0,
-                left: 0.0,
-            }),
-    )
-    .style(style::thin_scrollable)
+    column![
+        hero,
+        scrollable(
+            column![perf_card, watcher_card, audio_card, appearance_card]
+                .spacing(14)
+                .padding(Padding {
+                    top: 2.0,
+                    right: 10.0,
+                    bottom: 24.0,
+                    left: 0.0,
+                }),
+        )
+        .style(style::thin_scrollable)
+        .height(Length::Fill),
+    ]
+    .spacing(16)
     .height(Length::Fill)
     .into()
 }

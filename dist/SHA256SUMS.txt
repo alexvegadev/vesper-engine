@@ -1,0 +1,2 @@
+# Vesper Engine v0.1.0 release checksums
+61861ac340cf1d68ecd1ccb9e6b8e09a190b0a3dd9eb05bcc5632939c961768d  vesper-engine-0.1.0-windows-x64.zip

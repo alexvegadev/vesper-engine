@@ -64,6 +64,18 @@ pub enum Request {
         #[serde(default = "default_muted")]
         muted: bool,
     },
+    ApplyImage {
+        path: String,
+        #[serde(default)]
+        target: TargetMonitor,
+        #[serde(default)]
+        fit: VideoFit,
+    },
+    ApplyPackage {
+        package_dir: String,
+        #[serde(default)]
+        target: TargetMonitor,
+    },
     Next {
         #[serde(default)]
         target: TargetMonitor,

@@ -317,6 +317,45 @@ impl DaemonState {
         self.apply_source(target, source)
     }
 
+    /// Assign a local static image wallpaper (PNG, JPEG, WebP) rendered natively via `wgpu`.
+    pub fn apply_image(
+        &mut self,
+        target: &TargetMonitor,
+        path: &str,
+        fit: VideoFit,
+    ) -> Result<Vec<(MonitorId, WallpaperSource)>, String> {
+        let p = Path::new(path);
+        if !p.exists() {
+            return Err(format!("image file does not exist: '{path}'"));
+        }
+        let canonical = fs::canonicalize(p)
+            .map(|c| {
+                let s = c.to_string_lossy().to_string();
+                s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+            })
+            .unwrap_or_else(|_| path.to_string());
+        self.apply_source(
+            target,
+            WallpaperSource::Image {
+                path: canonical,
+                fit,
+            },
+        )
+    }
+
+    /// Load and validate a `project.json` wallpaper package directory and apply it.
+    pub fn apply_package(
+        &mut self,
+        target: &TargetMonitor,
+        package_dir: &str,
+    ) -> Result<(String, Vec<(MonitorId, WallpaperSource)>), String> {
+        let pkg = vesper_catalog::load_package_dir(Path::new(package_dir))
+            .map_err(|e| e.to_string())?;
+        let title = pkg.manifest.title.clone();
+        let updates = self.apply_source(target, pkg.source)?;
+        Ok((title, updates))
+    }
+
     /// Compute the primary display's dominant accent RGB when a shader is active.
     pub fn primary_shader_accent(&self) -> Option<[u8; 3]> {
         let primary_id = self
@@ -529,6 +568,7 @@ fn is_source_valid(src: &WallpaperSource) -> bool {
         WallpaperSource::Shader { id } => find_builtin_shader(id).is_some(),
         WallpaperSource::Video { path, .. } => Path::new(path).exists(),
         WallpaperSource::Web { url, .. } => normalize_web_wallpaper_url(url).is_ok(),
+        WallpaperSource::Image { path, .. } => Path::new(path).exists(),
     }
 }
 

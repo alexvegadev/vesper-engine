@@ -12,6 +12,7 @@ pub enum PreviewArtwork {
     Spectrum,
     Video { accent_rgb: [u8; 3] },
     Web { accent_rgb: [u8; 3] },
+    Image { accent_rgb: [u8; 3] },
 }
 
 impl PreviewArtwork {
@@ -26,6 +27,7 @@ impl PreviewArtwork {
             },
             WallpaperSource::Video { .. } => Self::Video { accent_rgb },
             WallpaperSource::Web { .. } => Self::Web { accent_rgb },
+            WallpaperSource::Image { .. } => Self::Image { accent_rgb },
         }
     }
 }
@@ -70,6 +72,7 @@ impl<Message> canvas::Program<Message> for PreviewBanner<'_> {
                 PreviewArtwork::Spectrum => draw_spectrum(frame, size),
                 PreviewArtwork::Video { accent_rgb } => draw_video_card(frame, size, *accent_rgb),
                 PreviewArtwork::Web { accent_rgb } => draw_web_card(frame, size, *accent_rgb),
+                PreviewArtwork::Image { accent_rgb } => draw_image_card(frame, size, *accent_rgb),
             }
 
             // Subtle bottom gradient scrim so card text/badges remain legible.
@@ -339,4 +342,32 @@ fn draw_web_card(frame: &mut Frame, size: Size, rgb: [u8; 3]) {
         &diamond,
         Stroke::default().with_width(1.8).with_color(accent),
     );
+}
+
+fn draw_image_card(frame: &mut Frame, size: Size, rgb: [u8; 3]) {
+    let accent = Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
+    let bg = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, size.height))
+        .add_stop(0.0, Color { a: 0.48, ..accent })
+        .add_stop(1.0, Color::from_rgb(0.04, 0.05, 0.09));
+    frame.fill_rectangle(Point::ORIGIN, size, bg);
+
+    // Stylized scenic mountain silhouette + sun badge
+    let sun = Path::circle(Point::new(size.width * 0.72, size.height * 0.30), 12.0);
+    frame.fill(&sun, Color::from_rgba(1.0, 0.94, 0.80, 0.75));
+
+    let peak1 = Path::new(|b| {
+        b.move_to(Point::new(0.0, size.height));
+        b.line_to(Point::new(size.width * 0.34, size.height * 0.44));
+        b.line_to(Point::new(size.width * 0.68, size.height));
+        b.close();
+    });
+    frame.fill(&peak1, Color::from_rgba(0.06, 0.08, 0.14, 0.82));
+
+    let peak2 = Path::new(|b| {
+        b.move_to(Point::new(size.width * 0.38, size.height));
+        b.line_to(Point::new(size.width * 0.76, size.height * 0.50));
+        b.line_to(Point::new(size.width, size.height));
+        b.close();
+    });
+    frame.fill(&peak2, Color::from_rgba(0.03, 0.04, 0.08, 0.90));
 }

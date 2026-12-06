@@ -85,7 +85,7 @@ impl TrayAndHotkeyGuard {
         let tray_icon = match generate_vesper_tray_icon() {
             Ok(icon) => match TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
-                .with_tooltip("Vesper Engine — Live Wallpaper")
+                .with_tooltip("Vesper Engine - Live Wallpaper")
                 .with_icon(icon)
                 .build()
             {

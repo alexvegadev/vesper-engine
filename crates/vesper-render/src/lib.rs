@@ -34,6 +34,8 @@ pub enum RenderError {
     VideoLoad { path: String, reason: String },
     #[error("failed to load web wallpaper '{url}': {reason}")]
     WebLoad { url: String, reason: String },
+    #[error("failed to load image wallpaper '{path}': {reason}")]
+    ImageLoad { path: String, reason: String },
     #[error("video playback error: {0}")]
     VideoPlayback(String),
     #[error("surface acquisition error on monitor {monitor_id}: {reason}")]

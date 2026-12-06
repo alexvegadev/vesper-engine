@@ -1,18 +1,24 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::keyboard::key::Named;
 use iced::mouse;
 use iced::widget::{
-    Space, button, canvas, column, container, horizontal_rule, mouse_area, row, stack, text,
-    text_input, tooltip, vertical_rule,
+    Space, button, canvas, column, container, image as iced_image, mouse_area, row, stack, text,
+    text_input, tooltip,
 };
 use iced::{
     Alignment, Color, Element, Event, Length, Padding, Size, Subscription, Task, Theme, daemon,
     event, keyboard, time, window,
 };
+use tokio::sync::Semaphore;
 use tracing::info;
+use vesper_catalog::{
+    CatalogClient, CatalogEntry, DEFAULT_GITHUB_REPO, InstalledPackage, UpdateClient,
+    default_packages_dir,
+};
 use vesper_protocol::{
     BatteryPolicy, DaemonStatus, MonitorId, PauseReason, Request, Response, TargetMonitor,
     VideoFit, WallpaperSource,
@@ -23,8 +29,11 @@ use crate::ipc_client::{send_request, spawn_daemon_process};
 use crate::library::{LibraryFilter, LibraryItem, LocalLibrary, VIDEO_EXTENSIONS, WEB_EXTENSIONS};
 use crate::monitor_cursor::active_cursor_monitor;
 use crate::screens;
+use crate::screens::discover::{DiscoverSource, entry_thumb_key};
 use crate::style::{self, AppThemeChoice};
+use crate::thumbs::{self, DecodedThumb};
 use crate::tray::{ShellAction, ShellEventBridge};
+use crate::widgets::{IconColor, IconKind, icon};
 use crate::win32_chrome::{ResizeEdge, begin_edge_resize};
 
 const HUD_WIDTH: f32 = 640.0;
@@ -40,6 +49,7 @@ pub enum WindowKind {
 pub enum NavTab {
     Library,
     Favorites,
+    Discover,
     Monitors,
     Settings,
 }
@@ -93,6 +103,19 @@ pub enum Message {
     ToggleAudioAutoMute(bool),
     ToggleAutoThemeDwm(bool),
     ThemeChanged(AppThemeChoice),
+    // Phase 5+: Online Catalog (Aura sources), Async Thumbnails & Self-Updater
+    CatalogSourceSelected(DiscoverSource),
+    CatalogQueryChanged(String),
+    CatalogNextPage,
+    CatalogPrevPage,
+    CatalogFetch,
+    CatalogFetched(Result<Vec<CatalogEntry>, String>),
+    CatalogThumbLoaded(String, Option<DecodedThumb>),
+    LocalThumbLoaded(String, Option<DecodedThumb>),
+    CatalogDownloadAndApply(CatalogEntry),
+    CatalogDownloaded(Result<(InstalledPackage, [u8; 3]), String>),
+    CheckForUpdates,
+    UpdateCheckFinished(Result<String, String>),
     // Quick Switcher HUD messages
     HudQueryChanged(String),
     HudSelectIndex(usize),
@@ -115,6 +138,11 @@ pub struct VesperApp {
     library: LocalLibrary,
     card_preview_caches: HashMap<String, canvas::Cache>,
     hud_preview_caches: HashMap<String, canvas::Cache>,
+    local_thumbs: HashMap<String, iced_image::Handle>,
+    local_thumbs_pending: HashSet<String>,
+    catalog_thumbs: HashMap<String, iced_image::Handle>,
+    catalog_thumbs_pending: HashSet<String>,
+    thumb_semaphore: Arc<Semaphore>,
     status: Option<DaemonStatus>,
     last_message: String,
     daemon_online: bool,
@@ -138,6 +166,16 @@ pub struct VesperApp {
     hud_selected: usize,
     hud_cursor_monitor: Option<MonitorId>,
     hud_target_all: bool,
+
+    // Online catalog & updater state
+    catalog_source: DiscoverSource,
+    catalog_query: String,
+    catalog_page: u32,
+    catalog_entries: Vec<CatalogEntry>,
+    catalog_loading: bool,
+    catalog_downloading_id: Option<String>,
+    catalog_error: Option<String>,
+    update_status: String,
 }
 
 impl VesperApp {
@@ -150,12 +188,17 @@ impl VesperApp {
             library,
             card_preview_caches: HashMap::new(),
             hud_preview_caches: HashMap::new(),
+            local_thumbs: HashMap::new(),
+            local_thumbs_pending: HashSet::new(),
+            catalog_thumbs: HashMap::new(),
+            catalog_thumbs_pending: HashSet::new(),
+            thumb_semaphore: Arc::new(Semaphore::new(6)),
             status: None,
             last_message: "Connecting to vesper-daemon...".into(),
             daemon_online: false,
             main_maximized: false,
             last_titlebar_press: None,
-            theme_choice: AppThemeChoice::VesperMidnight,
+            theme_choice: AppThemeChoice::VesperObsidian,
             active_tab: NavTab::Library,
             search_query: String::new(),
             filter: LibraryFilter::All,
@@ -169,10 +212,18 @@ impl VesperApp {
             hud_selected: 0,
             hud_cursor_monitor: None,
             hud_target_all: false,
+            catalog_source: DiscoverSource::All,
+            catalog_query: String::new(),
+            catalog_page: 1,
+            catalog_entries: Vec::new(),
+            catalog_loading: false,
+            catalog_downloading_id: None,
+            catalog_error: None,
+            update_status: "Up to date check ready".into(),
         };
         app.sync_preview_caches();
 
-        let mut tasks = vec![app.fetch_status_task()];
+        let mut tasks = vec![app.fetch_status_task(), app.load_missing_local_thumbs_task()];
         if args.hud {
             tasks.push(app.open_hud_task());
         } else if !args.tray {
@@ -237,6 +288,62 @@ impl VesperApp {
             self.card_preview_caches.entry(item.id.clone()).or_default();
             self.hud_preview_caches.entry(item.id.clone()).or_default();
         }
+    }
+
+    fn load_missing_local_thumbs_task(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for item in &self.library.items {
+            if self.local_thumbs.contains_key(&item.id)
+                || self.local_thumbs_pending.contains(&item.id)
+            {
+                continue;
+            }
+            if let Some(path) = item.thumbnail_source_path() {
+                let id = item.id.clone();
+                self.local_thumbs_pending.insert(id.clone());
+                let sem = self.thumb_semaphore.clone();
+                tasks.push(Task::perform(
+                    async move {
+                        let _permit = sem.acquire_owned().await.ok();
+                        let decoded = thumbs::load_local_thumbnail(path).await;
+                        (id, decoded)
+                    },
+                    |(id, decoded)| Message::LocalThumbLoaded(id, decoded),
+                ));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn spawn_catalog_thumb_tasks(&mut self, entries: &[CatalogEntry]) -> Task<Message> {
+        let Ok(client) = CatalogClient::new() else {
+            return Task::none();
+        };
+        let mut tasks = Vec::new();
+        for entry in entries {
+            if entry.preview_url.is_empty() {
+                continue;
+            }
+            let key = entry_thumb_key(entry);
+            if self.catalog_thumbs.contains_key(&key)
+                || self.catalog_thumbs_pending.contains(&key)
+            {
+                continue;
+            }
+            self.catalog_thumbs_pending.insert(key.clone());
+            let client = client.clone();
+            let url = entry.preview_url.clone();
+            let sem = self.thumb_semaphore.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    let decoded = thumbs::fetch_remote_thumbnail(client, key.clone(), url).await;
+                    (key, decoded)
+                },
+                |(key, decoded)| Message::CatalogThumbLoaded(key, decoded),
+            ));
+        }
+        Task::batch(tasks)
     }
 
     fn clear_active_preview_caches(&mut self) {
@@ -362,6 +469,11 @@ impl VesperApp {
                 url: url.clone(),
                 target,
                 muted: *muted,
+            },
+            WallpaperSource::Image { path, fit } => Request::ApplyImage {
+                path: path.clone(),
+                target,
+                fit: *fit,
             },
         };
         self.send_command_task(req)
@@ -524,6 +636,10 @@ impl VesperApp {
             }
             Message::SelectTab(tab) => {
                 self.active_tab = tab;
+                if tab == NavTab::Discover && self.catalog_entries.is_empty() && !self.catalog_loading
+                {
+                    return self.update(Message::CatalogFetch);
+                }
                 Task::none()
             }
             Message::SearchChanged(q) => {
@@ -560,6 +676,7 @@ impl VesperApp {
                 if self.library.remove_item(&id) {
                     self.card_preview_caches.remove(&id);
                     self.hud_preview_caches.remove(&id);
+                    self.local_thumbs.remove(&id);
                     self.last_message = "Removed wallpaper from library".into();
                     return self.save_library_task();
                 }
@@ -745,6 +862,169 @@ impl VesperApp {
                 self.last_message = format!("Theme switched to {choice}");
                 Task::none()
             }
+            Message::CatalogSourceSelected(source) => {
+                self.catalog_source = source;
+                self.catalog_page = 1;
+                self.catalog_entries.clear();
+                self.catalog_error = None;
+                self.update(Message::CatalogFetch)
+            }
+            Message::CatalogQueryChanged(q) => {
+                self.catalog_query = q;
+                self.catalog_page = 1;
+                Task::none()
+            }
+            Message::CatalogNextPage => {
+                self.catalog_page = self.catalog_page.saturating_add(1);
+                self.update(Message::CatalogFetch)
+            }
+            Message::CatalogPrevPage => {
+                if self.catalog_page > 1 {
+                    self.catalog_page -= 1;
+                    return self.update(Message::CatalogFetch);
+                }
+                Task::none()
+            }
+            Message::CatalogFetch => {
+                self.catalog_loading = true;
+                self.catalog_error = None;
+                let source = self.catalog_source;
+                let query = self.catalog_query.clone();
+                let page = self.catalog_page;
+                Task::perform(
+                    async move {
+                        let client = CatalogClient::new().map_err(|e| e.to_string())?;
+                        match source {
+                            DiscoverSource::All => client
+                                .fetch_all_aura_sources(&query, page)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            DiscoverSource::MotionBgs => client
+                                .fetch_motionbgs(&query, page)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            DiscoverSource::LiveWallpapers4Free => client
+                                .fetch_livewallpapers4free(&query, page, 18)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            DiscoverSource::BingDaily => {
+                                client.fetch_bing_daily(8).await.map_err(|e| e.to_string())
+                            }
+                            DiscoverSource::Wallhaven => client
+                                .search_wallhaven(&query, None, page)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            DiscoverSource::DenverCoder1 => client
+                                .fetch_denvercoder1(&query, page, 24)
+                                .await
+                                .map_err(|e| e.to_string()),
+                        }
+                    },
+                    Message::CatalogFetched,
+                )
+            }
+            Message::CatalogFetched(res) => {
+                self.catalog_loading = false;
+                match res {
+                    Ok(entries) => {
+                        self.last_message = format!("Loaded {} online wallpaper(s)", entries.len());
+                        let thumb_task = self.spawn_catalog_thumb_tasks(&entries);
+                        self.catalog_entries = entries;
+                        self.catalog_error = None;
+                        thumb_task
+                    }
+                    Err(err) => {
+                        self.catalog_error = Some(err.clone());
+                        self.last_message = format!("Catalog error: {err}");
+                        Task::none()
+                    }
+                }
+            }
+            Message::CatalogThumbLoaded(key, decoded) => {
+                self.catalog_thumbs_pending.remove(&key);
+                if let Some(d) = decoded {
+                    self.catalog_thumbs
+                        .insert(key, iced_image::Handle::from_rgba(d.width, d.height, d.rgba));
+                }
+                Task::none()
+            }
+            Message::LocalThumbLoaded(id, decoded) => {
+                self.local_thumbs_pending.remove(&id);
+                if let Some(d) = decoded {
+                    self.local_thumbs
+                        .insert(id, iced_image::Handle::from_rgba(d.width, d.height, d.rgba));
+                }
+                Task::none()
+            }
+            Message::CatalogDownloadAndApply(entry) => {
+                self.catalog_downloading_id = Some(entry.id.clone());
+                self.last_message = format!("Downloading '{}'...", entry.title);
+                let accent = entry.accent_rgb;
+                Task::perform(
+                    async move {
+                        let client = CatalogClient::new().map_err(|e| e.to_string())?;
+                        let root = default_packages_dir();
+                        let pkg = client
+                            .download_to_package(&entry, &root)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok((pkg, accent))
+                    },
+                    Message::CatalogDownloaded,
+                )
+            }
+            Message::CatalogDownloaded(res) => {
+                self.catalog_downloading_id = None;
+                match res {
+                    Ok((pkg, accent)) => {
+                        let item = self.library.upsert_package(&pkg, accent);
+                        self.sync_preview_caches();
+                        self.last_message = format!("Installed & applied '{}'", item.title);
+                        let target = self.selected_target.clone();
+                        let pkg_dir = pkg.root_dir.to_string_lossy().to_string();
+                        Task::batch([
+                            self.save_library_task(),
+                            self.load_missing_local_thumbs_task(),
+                            self.send_command_task(Request::ApplyPackage {
+                                package_dir: pkg_dir,
+                                target,
+                            }),
+                        ])
+                    }
+                    Err(err) => {
+                        self.last_message = format!("Download failed: {err}");
+                        Task::none()
+                    }
+                }
+            }
+            Message::CheckForUpdates => {
+                self.update_status = "Checking GitHub Releases...".into();
+                Task::perform(
+                    async move {
+                        let client = UpdateClient::new().map_err(|e| e.to_string())?;
+                        let res = client
+                            .check_latest(env!("CARGO_PKG_VERSION"), DEFAULT_GITHUB_REPO)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if res.update_available {
+                            Ok(format!(
+                                "Update available: v{} ({})",
+                                res.latest_version, res.release_url
+                            ))
+                        } else {
+                            Ok(format!("Up to date (latest v{})", res.latest_version))
+                        }
+                    },
+                    Message::UpdateCheckFinished,
+                )
+            }
+            Message::UpdateCheckFinished(res) => {
+                self.update_status = match res {
+                    Ok(msg) => msg,
+                    Err(err) => format!("Update check unavailable ({err})"),
+                };
+                Task::none()
+            }
             Message::HudQueryChanged(q) => {
                 self.hud_query = q;
                 self.hud_selected = 0;
@@ -823,6 +1103,7 @@ impl VesperApp {
                 screens::hud::view(
                     &items,
                     &self.hud_preview_caches,
+                    &self.local_thumbs,
                     &self.hud_query,
                     self.hud_selected,
                     self.hud_cursor_monitor.as_ref(),
@@ -848,6 +1129,7 @@ impl VesperApp {
                 &self.library,
                 self.status.as_ref(),
                 &self.card_preview_caches,
+                &self.local_thumbs,
                 false,
                 self.filter,
                 &self.search_query,
@@ -857,10 +1139,21 @@ impl VesperApp {
                 &self.library,
                 self.status.as_ref(),
                 &self.card_preview_caches,
+                &self.local_thumbs,
                 true,
                 LibraryFilter::Favorites,
                 &self.search_query,
                 &self.selected_target,
+            ),
+            NavTab::Discover => screens::discover::view(
+                self.catalog_source,
+                &self.catalog_query,
+                self.catalog_page,
+                &self.catalog_entries,
+                &self.catalog_thumbs,
+                self.catalog_loading,
+                self.catalog_downloading_id.as_deref(),
+                self.catalog_error.as_deref(),
             ),
             NavTab::Monitors => screens::monitors::view(self.status.as_ref(), &self.selected_target),
             NavTab::Settings => screens::settings::view(
@@ -871,19 +1164,25 @@ impl VesperApp {
                 self.video_fit,
                 self.fps_slider,
                 self.volume_slider,
+                &self.update_status,
             ),
         };
 
         let content = container(screen)
-            .padding(Padding::from([18, 22]))
+            .padding(Padding {
+                top: 18.0,
+                right: 24.0,
+                bottom: 18.0,
+                left: 24.0,
+            })
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let body = row![sidebar, vertical_rule(1), content]
+        let body = row![sidebar, content]
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let shell = container(column![titlebar, horizontal_rule(1), body].height(Length::Fill))
+        let shell = container(column![titlebar, body].height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(style::window_frame(self.main_maximized));
@@ -897,73 +1196,89 @@ impl VesperApp {
 
     fn view_titlebar(&self) -> Element<'_, Message> {
         let (badge_text, badge_color) = if !self.daemon_online {
-            ("● OFFLINE".to_string(), Color::from_rgb(0.92, 0.34, 0.42))
+            ("OFFLINE".to_string(), Color::from_rgb(0.96, 0.35, 0.43))
         } else if let Some(s) = &self.status {
             if s.paused {
                 let reasons: Vec<String> =
                     s.pause_reasons.iter().map(ToString::to_string).collect();
                 (
-                    format!("❚❚ PAUSED · {}", reasons.join(", ")),
+                    format!("PAUSED - {}", reasons.join(", ")),
                     Color::from_rgb(0.96, 0.72, 0.28),
                 )
             } else {
                 (
-                    format!("● LIVE · {:.0} FPS · {}", s.measured_fps, s.gpu_backend),
-                    Color::from_rgb(0.16, 0.85, 0.69),
+                    format!("LIVE - {:.0} FPS - {}", s.measured_fps, s.gpu_backend),
+                    Color::from_rgb(0.14, 0.88, 0.70),
                 )
             }
         } else {
-            ("◌ CONNECTING".to_string(), Color::from_rgb(0.55, 0.44, 0.96))
+            ("CONNECTING".to_string(), Color::from_rgb(0.55, 0.44, 0.96))
         };
 
         let gpu_hint = self
             .status
             .as_ref()
-            .map(|s| format!("{} · {}", s.gpu_adapter, s.topology))
-            .unwrap_or_else(|| "Windows Desktop Engine".into());
+            .map(|s| format!("{} | {}", s.gpu_adapter, s.topology))
+            .unwrap_or_else(|| "Windows Desktop Live Engine".into());
 
-        // Draggable brand + telemetry zone (left-drag moves window, double-click maximizes,
-        // right-click opens native Windows system menu).
+        // Draggable brand + live status telemetry zone
         let drag_zone = mouse_area(
             row![
-                container(Space::new(9, 9)).style(style::brand_dot),
-                text("VESPER").size(13).style(style::primary_text),
-                text("ENGINE").size(13).style(style::muted_text),
-                Space::with_width(10),
-                container(text(badge_text).size(11).color(badge_color))
-                    .padding(Padding::from([3, 10]))
-                    .style(style::pill(badge_color)),
+                container(text("V").size(11).font(style::font_bold()).color(Color::WHITE))
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .style(style::brand_badge),
+                text("VESPER").size(13).font(style::font_bold()),
                 Space::with_width(8),
+                container(
+                    row![
+                        icon(IconKind::Dot, 8.0, IconColor::Custom(badge_color)),
+                        text(badge_text)
+                            .size(10)
+                            .font(style::font_bold())
+                            .color(badge_color),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                )
+                .padding(Padding::from([4, 10]))
+                .style(style::pill(badge_color)),
+                Space::with_width(6),
                 text(gpu_hint).size(11).style(style::muted_text),
                 Space::with_width(Length::Fill),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(Alignment::Center)
-            .padding(Padding::from([0, 14]))
+            .padding(Padding::from([0, 16]))
             .width(Length::Fill)
             .height(Length::Fill),
         )
         .on_press(Message::DragWindow)
         .on_right_press(Message::ShowSystemMenu);
 
-        // Quick playback controls integrated cleanly into the frameless header
         let playback_controls: Element<'_, Message> = if self.daemon_online {
             let paused = self.status.as_ref().is_some_and(|s| s.paused);
             row![
-                button(text("Next").size(12))
+                button(text("Next").size(11).font(style::font_medium()))
                     .padding(Padding::from([5, 11]))
                     .style(style::subtle_button)
                     .on_press(Message::NextWallpaper),
-                button(text(if paused { "Resume" } else { "Pause" }).size(12))
-                    .padding(Padding::from([5, 12]))
-                    .style(style::primary_button)
-                    .on_press(Message::TogglePause),
+                button(
+                    text(if paused { "Resume" } else { "Pause" })
+                        .size(11)
+                        .font(style::font_semibold())
+                )
+                .padding(Padding::from([5, 12]))
+                .style(style::primary_button)
+                .on_press(Message::TogglePause),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
             .into()
         } else {
-            button(text("Start Daemon").size(12))
+            button(text("Start Daemon").size(11).font(style::font_semibold()))
                 .padding(Padding::from([5, 12]))
                 .style(style::primary_button)
                 .on_press(Message::StartDaemon)
@@ -972,8 +1287,8 @@ impl VesperApp {
 
         let win_controls = row![
             tooltip(
-                button(text("—").size(12))
-                    .padding(Padding::from([5, 10]))
+                button(icon(IconKind::Minimize, 13.0, IconColor::Muted))
+                    .padding(Padding::from([8, 11]))
                     .style(style::window_control_button)
                     .on_press(Message::MinimizeWindow),
                 container(text("Minimize").size(11))
@@ -982,18 +1297,26 @@ impl VesperApp {
                 tooltip::Position::Bottom,
             ),
             tooltip(
-                button(text(if self.main_maximized { "❐" } else { "□" }).size(12))
-                    .padding(Padding::from([5, 10]))
-                    .style(style::window_control_button)
-                    .on_press(Message::ToggleMaximizeWindow),
+                button(icon(
+                    if self.main_maximized {
+                        IconKind::Restore
+                    } else {
+                        IconKind::Maximize
+                    },
+                    13.0,
+                    IconColor::Muted,
+                ))
+                .padding(Padding::from([8, 11]))
+                .style(style::window_control_button)
+                .on_press(Message::ToggleMaximizeWindow),
                 container(text(if self.main_maximized { "Restore" } else { "Maximize" }).size(11))
                     .padding(Padding::from([4, 8]))
                     .style(style::tooltip_box),
                 tooltip::Position::Bottom,
             ),
             tooltip(
-                button(text("✕").size(12))
-                    .padding(Padding::from([5, 10]))
+                button(icon(IconKind::Close, 13.0, IconColor::Muted))
+                    .padding(Padding::from([8, 11]))
                     .style(style::window_close_button)
                     .on_press(Message::CloseMainWindow),
                 container(text("Hide to System Tray").size(11))
@@ -1009,17 +1332,15 @@ impl VesperApp {
             row![
                 drag_zone,
                 playback_controls,
-                Space::with_width(10),
-                vertical_rule(1),
-                Space::with_width(6),
+                Space::with_width(14),
                 win_controls,
-                Space::with_width(8),
+                Space::with_width(10),
             ]
             .align_y(Alignment::Center)
-            .height(Length::Fixed(44.0)),
+            .height(Length::Fixed(48.0)),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(44.0))
+        .height(Length::Fixed(48.0))
         .style(style::titlebar_surface(self.main_maximized))
         .into()
     }
@@ -1100,50 +1421,112 @@ impl VesperApp {
             .into()
     }
 
-    fn view_sidebar(&self, hotkey_label: &str) -> Element<'_, Message> {
+    fn view_sidebar<'a>(&'a self, hotkey_label: &'a str) -> Element<'a, Message> {
         let fav_count = self.library.items.iter().filter(|i| i.favorite).count();
         let total_count = self.library.items.len();
         let mon_count = self.status.as_ref().map(|s| s.monitors.len()).unwrap_or(0);
 
-        let nav_btn = |label: String, tab: NavTab| {
-            button(text(label).size(13))
+        let nav_btn = |ic: IconKind, label: &'static str, count: Option<usize>, tab: NavTab| {
+            let active = self.active_tab == tab;
+            let icon_col = if active {
+                IconColor::Primary
+            } else {
+                IconColor::Muted
+            };
+            let mut inner = row![
+                icon(ic, 15.0, icon_col),
+                text(label).size(13).font(if active {
+                    style::font_semibold()
+                } else {
+                    style::font_medium()
+                }),
+                Space::with_width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            if let Some(n) = count {
+                inner = inner.push(
+                    container(text(n.to_string()).size(10).font(style::font_semibold()))
+                        .padding(Padding::from([2, 7]))
+                        .style(style::count_badge(active)),
+                );
+            }
+
+            button(inner)
                 .width(Length::Fill)
-                .padding(Padding::from([10, 13]))
-                .style(style::nav_button(self.active_tab == tab))
+                .padding(Padding::from([10, 12]))
+                .style(style::nav_button(active))
                 .on_press(Message::SelectTab(tab))
         };
 
         let nav = column![
-            text("WORKSPACE").size(10).style(style::muted_text),
-            nav_btn(format!("Library  ·  {total_count}"), NavTab::Library),
-            nav_btn(format!("Favorites  ·  {fav_count}"), NavTab::Favorites),
-            nav_btn(format!("Monitors  ·  {mon_count}"), NavTab::Monitors),
-            Space::with_height(8),
-            text("SYSTEM").size(10).style(style::muted_text),
-            nav_btn("Settings".into(), NavTab::Settings),
+            text("EXPLORE")
+                .size(10)
+                .font(style::font_bold())
+                .style(style::muted_text),
+            nav_btn(IconKind::Grid, "Library", Some(total_count), NavTab::Library),
+            nav_btn(IconKind::StarOutline, "Favorites", Some(fav_count), NavTab::Favorites),
+            nav_btn(IconKind::Compass, "Discover", None, NavTab::Discover),
+            Space::with_height(10),
+            text("SYSTEM")
+                .size(10)
+                .font(style::font_bold())
+                .style(style::muted_text),
+            nav_btn(IconKind::Monitor, "Displays", Some(mon_count), NavTab::Monitors),
+            nav_btn(IconKind::Sliders, "Settings", None, NavTab::Settings),
         ]
-        .spacing(6);
+        .spacing(5);
 
-        let quick_switcher_box = container(
+        // Now Playing / Active Wallpaper status mini-card
+        let active_name = self
+            .status
+            .as_ref()
+            .and_then(|s| s.assignments.first())
+            .map(|a| a.source.label())
+            .unwrap_or_else(|| "No active wallpaper".into());
+        let accent_rgb = self
+            .status
+            .as_ref()
+            .map(|s| s.palette.accent_rgb)
+            .unwrap_or([32, 224, 176]);
+        let accent_col = Color::from_rgb8(accent_rgb[0], accent_rgb[1], accent_rgb[2]);
+
+        let now_playing = container(
             column![
-                button(text("Quick Switcher HUD").size(12))
-                    .width(Length::Fill)
-                    .padding(Padding::from([9, 12]))
-                    .style(style::subtle_button)
-                    .on_press(Message::ToggleHud),
-                text(format!("Hotkey: {hotkey_label}"))
-                    .size(11)
-                    .style(style::muted_text),
+                row![
+                    container(Space::new(10, 10)).style(style::swatch_box(accent_col)),
+                    text("ACTIVE SCENE")
+                        .size(10)
+                        .font(style::font_bold())
+                        .style(style::muted_text),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+                text(active_name).size(12).font(style::font_semibold()),
+                Space::with_height(4),
+                button(
+                    row![
+                        text("Quick Switcher").size(11).font(style::font_semibold()),
+                        Space::with_width(Length::Fill),
+                        text(hotkey_label).size(10).style(style::muted_text),
+                    ]
+                    .align_y(Alignment::Center)
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([7, 10]))
+                .style(style::subtle_button)
+                .on_press(Message::ToggleHud),
             ]
             .spacing(6),
         )
-        .padding(11)
+        .padding(12)
         .width(Length::Fill)
-        .style(style::card(false));
+        .style(style::now_playing_card);
 
         let footer = column![
             text(&self.last_message).size(11).style(style::muted_text),
-            button(text("Quit Vesper UI").size(12))
+            button(text("Quit Vesper UI").size(11).font(style::font_medium()))
                 .width(Length::Fill)
                 .padding(Padding::from([7, 10]))
                 .style(style::subtle_button)
@@ -1155,14 +1538,18 @@ impl VesperApp {
             column![
                 nav,
                 Space::with_height(Length::Fill),
-                quick_switcher_box,
-                horizontal_rule(1),
+                now_playing,
                 footer,
             ]
             .spacing(12)
-            .padding(14),
+            .padding(Padding {
+                top: 14.0,
+                right: 12.0,
+                bottom: 14.0,
+                left: 12.0,
+            }),
         )
-        .width(Length::Fixed(222.0))
+        .width(Length::Fixed(236.0))
         .height(Length::Fill)
         .style(style::sidebar_surface(self.main_maximized))
         .into()

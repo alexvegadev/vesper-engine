@@ -192,7 +192,7 @@ impl canvas::Program<crate::app::Message> for MonitorMapCanvas<'_> {
 
             frame.fill_text(Text {
                 content: format!(
-                    "{}×{} · {}%",
+                    "{}x{} | {}%",
                     mon.bounds.width, mon.bounds.height, mon.scale_percent
                 ),
                 position: Point::new(center.x, center.y + 10.0),

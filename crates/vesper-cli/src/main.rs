@@ -1,9 +1,14 @@
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
+use vesper_catalog::{
+    CatalogClient, DEFAULT_GITHUB_REPO, UpdateClient, default_packages_dir, load_package_dir,
+    pack_vesper_archive, scan_packages_dir, unpack_vesper_archive,
+};
 use vesper_host::{enable_per_monitor_v2_dpi, enumerate_monitors, probe_desktop_topology};
 use vesper_protocol::{
     BatteryPolicy, DEFAULT_PIPE_NAME, MonitorId, PauseReason, Request, RequestEnvelope, Response,
@@ -89,6 +94,33 @@ enum Command {
         #[arg(long)]
         unmuted: bool,
     },
+    /// Apply a local PNG/JPEG/WebP image wallpaper rendered natively via `wgpu`.
+    ApplyImage {
+        /// Path to a local image file.
+        path: String,
+        /// Target monitor: `all`, `primary`, or a device name like `\\.\DISPLAY1`.
+        #[arg(long, default_value = "all")]
+        monitor: String,
+        /// Aspect-ratio scaling mode.
+        #[arg(long, value_enum, default_value_t = CliVideoFit::Cover)]
+        fit: CliVideoFit,
+    },
+    /// Browse and download wallpapers from online catalogs (Bing Daily, Wallhaven, open feeds).
+    Catalog {
+        #[command(subcommand)]
+        action: CatalogSubcommand,
+    },
+    /// Inspect, apply, pack, or install Vesper `project.json` wallpaper packages and `.vesper` archives.
+    Package {
+        #[command(subcommand)]
+        action: PackageSubcommand,
+    },
+    /// Check GitHub Releases for Vesper Engine updates.
+    Update {
+        /// GitHub repository in `owner/repo` format.
+        #[arg(long, default_value = DEFAULT_GITHUB_REPO)]
+        repo: String,
+    },
     /// Cycle to the next built-in shader.
     Next {
         /// Target monitor: `all`, `primary`, or a device name like `\\.\DISPLAY1`.
@@ -144,6 +176,94 @@ enum Command {
         #[arg(long)]
         spawn_workerw: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum CatalogSubcommand {
+    /// Browse all 5 Aura wallpaper sources together (MotionBGS, LiveWallpapers4Free, Wallhaven, Bing Daily, DenverCoder1).
+    All {
+        /// Optional search query across all sources.
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// Download the first matching result and apply it live.
+        #[arg(long)]
+        apply_first: bool,
+    },
+    /// Browse or search MotionBGS animated 4K/HD MP4 live wallpapers.
+    Motionbgs {
+        /// Search query (empty lists trending live wallpapers).
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// Download the first matching live MP4 and apply it.
+        #[arg(long)]
+        apply_first: bool,
+    },
+    /// Browse or search LiveWallpapers4Free animated MP4 live wallpapers.
+    Livewallpapers4free {
+        /// Search query (empty lists latest live wallpapers).
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// Download the first matching live MP4 and apply it.
+        #[arg(long)]
+        apply_first: bool,
+    },
+    /// List the latest Bing Daily UHD wallpapers.
+    Bing {
+        #[arg(long, default_value_t = 5)]
+        count: usize,
+        /// Download the top (today's) Bing Daily wallpaper into a package and apply it.
+        #[arg(long)]
+        apply_today: bool,
+    },
+    /// Search Wallhaven's SFW wallpaper catalog.
+    Wallhaven {
+        /// Search query (empty returns monthly toplist).
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// Optional Wallhaven API key.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Download the first matching result and apply it live.
+        #[arg(long)]
+        apply_first: bool,
+    },
+    /// Browse DenverCoder1's curated Minimalistic Wallpaper Collection.
+    Denvercoder1 {
+        /// Optional filter keyword.
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// Download the first matching result and apply it live.
+        #[arg(long)]
+        apply_first: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PackageSubcommand {
+    /// List installed `project.json` packages in `%LOCALAPPDATA%\vesper-engine\packages`.
+    List,
+    /// Validate and display a package directory's `project.json` manifest.
+    Inspect { dir: String },
+    /// Apply a `project.json` package directory to the running daemon.
+    Apply {
+        dir: String,
+        #[arg(long, default_value = "all")]
+        monitor: String,
+    },
+    /// Pack a `project.json` package directory into a portable `.vesper` archive.
+    Pack { dir: String, out: String },
+    /// Install a `.vesper` archive into `%LOCALAPPDATA%\vesper-engine\packages`.
+    Install { archive: String },
 }
 
 fn parse_target_monitor(raw: &str) -> TargetMonitor {
@@ -285,6 +405,35 @@ async fn main() -> Result<()> {
     if let Command::Probe { spawn_workerw } = cli.command {
         return run_local_probe(spawn_workerw);
     }
+    if let Command::Catalog { action } = cli.command {
+        return run_catalog_command(&cli.pipe, action).await;
+    }
+    if let Command::Update { repo } = cli.command {
+        let client = UpdateClient::new()?;
+        let res = client.check_latest(env!("CARGO_PKG_VERSION"), &repo).await?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        } else {
+            println!("Current version : v{}", res.current_version);
+            println!("Latest release  : v{}", res.latest_version);
+            println!(
+                "Status          : {}",
+                if res.update_available {
+                    "UPDATE AVAILABLE"
+                } else {
+                    "Up to date"
+                }
+            );
+            println!("Release URL     : {}", res.release_url);
+            if let Some(asset) = &res.asset_name {
+                println!("Installer asset : {asset}");
+            }
+        }
+        return Ok(());
+    }
+    if let Command::Package { action } = cli.command {
+        return run_package_command(&cli.pipe, cli.json, action).await;
+    }
 
     let request = match cli.command {
         Command::Status => Request::Status,
@@ -313,6 +462,11 @@ async fn main() -> Result<()> {
             url,
             target: parse_target_monitor(&monitor),
             muted: !unmuted,
+        },
+        Command::ApplyImage { path, monitor, fit } => Request::ApplyImage {
+            path,
+            target: parse_target_monitor(&monitor),
+            fit: fit.into(),
         },
         Command::Next { monitor } => Request::Next {
             target: parse_target_monitor(&monitor),
@@ -349,7 +503,10 @@ async fn main() -> Result<()> {
         },
         Command::AutoTheme { enabled } => Request::SetAutoTheme { enabled },
         Command::Shutdown => Request::Shutdown,
-        Command::Probe { .. } => unreachable!(),
+        Command::Probe { .. }
+        | Command::Catalog { .. }
+        | Command::Package { .. }
+        | Command::Update { .. } => unreachable!(),
     };
 
     let envelope = send_request(&cli.pipe, request).await?;
@@ -484,5 +641,150 @@ async fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+async fn run_catalog_command(pipe: &str, action: CatalogSubcommand) -> Result<()> {
+    let client = CatalogClient::new()?;
+    let pkg_root = default_packages_dir();
+
+    let (items, apply_first) = match action {
+        CatalogSubcommand::All {
+            query,
+            page,
+            apply_first,
+        } => (client.fetch_all_aura_sources(&query, page).await?, apply_first),
+        CatalogSubcommand::Motionbgs {
+            query,
+            page,
+            apply_first,
+        } => (client.fetch_motionbgs(&query, page).await?, apply_first),
+        CatalogSubcommand::Livewallpapers4free {
+            query,
+            page,
+            apply_first,
+        } => (
+            client.fetch_livewallpapers4free(&query, page, 18).await?,
+            apply_first,
+        ),
+        CatalogSubcommand::Bing { count, apply_today } => {
+            (client.fetch_bing_daily(count).await?, apply_today)
+        }
+        CatalogSubcommand::Wallhaven {
+            query,
+            page,
+            api_key,
+            apply_first,
+        } => (
+            client
+                .search_wallhaven(&query, api_key.as_deref(), page)
+                .await?,
+            apply_first,
+        ),
+        CatalogSubcommand::Denvercoder1 {
+            query,
+            page,
+            apply_first,
+        } => (
+            client.fetch_denvercoder1(&query, page, 20).await?,
+            apply_first,
+        ),
+    };
+
+    for (idx, item) in items.iter().take(15).enumerate() {
+        println!(
+            "[{}] [{}] {} — {} ({})",
+            idx + 1,
+            item.provider.short_label(),
+            item.id,
+            item.title,
+            item.resolution
+        );
+    }
+
+    if apply_first {
+        if let Some(first) = items.first() {
+            let pkg = client.download_to_package(first, &pkg_root).await?;
+            println!("Downloaded package: {}", pkg.root_dir.display());
+            let env = send_request(
+                pipe,
+                Request::ApplyPackage {
+                    package_dir: pkg.root_dir.to_string_lossy().to_string(),
+                    target: TargetMonitor::All,
+                },
+            )
+            .await?;
+            if let Response::Ack { message } = env.response {
+                println!("{message}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_package_command(pipe: &str, json: bool, action: PackageSubcommand) -> Result<()> {
+    let root = default_packages_dir();
+    match action {
+        PackageSubcommand::List => {
+            let pkgs = scan_packages_dir(&root);
+            if pkgs.is_empty() {
+                println!("No packages installed in {}", root.display());
+            } else {
+                for pkg in pkgs {
+                    println!(
+                        "{:<24}  {:<28}  {:?}  {}",
+                        pkg.manifest.id,
+                        pkg.manifest.title,
+                        pkg.manifest.kind,
+                        pkg.root_dir.display()
+                    );
+                }
+            }
+        }
+        PackageSubcommand::Inspect { dir } => {
+            let pkg = load_package_dir(Path::new(&dir))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&pkg.manifest)?);
+            } else {
+                println!("Package ID  : {}", pkg.manifest.id);
+                println!("Title       : {}", pkg.manifest.title);
+                println!("Author      : {}", pkg.manifest.author);
+                println!("Kind        : {:?}", pkg.manifest.kind);
+                println!("Entry       : {}", pkg.manifest.entry);
+                println!("Source      : {}", pkg.source.label());
+                if let Some(sha) = &pkg.manifest.sha256 {
+                    println!("SHA-256     : {sha}");
+                }
+            }
+        }
+        PackageSubcommand::Apply { dir, monitor } => {
+            let env = send_request(
+                pipe,
+                Request::ApplyPackage {
+                    package_dir: dir,
+                    target: parse_target_monitor(&monitor),
+                },
+            )
+            .await?;
+            match env.response {
+                Response::Ack { message } => println!("{message}"),
+                Response::Error { code, message } => bail!("{code}: {message}"),
+                _ => {}
+            }
+        }
+        PackageSubcommand::Pack { dir, out } => {
+            let bytes = pack_vesper_archive(Path::new(&dir), Path::new(&out))?;
+            println!("Packed {bytes} bytes into {out}");
+        }
+        PackageSubcommand::Install { archive } => {
+            let installed = unpack_vesper_archive(Path::new(&archive), &root)?;
+            println!(
+                "Installed package '{}' ({}) into {}",
+                installed.manifest.title,
+                installed.manifest.id,
+                installed.root_dir.display()
+            );
+        }
+    }
     Ok(())
 }

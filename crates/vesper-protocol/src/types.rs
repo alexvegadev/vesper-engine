@@ -176,6 +176,12 @@ pub enum WallpaperSource {
         #[serde(default = "default_true")]
         muted: bool,
     },
+    Image {
+        /// Local PNG, JPEG, or WebP wallpaper rendered natively via `wgpu`.
+        path: String,
+        #[serde(default)]
+        fit: VideoFit,
+    },
 }
 
 fn default_true() -> bool {
@@ -201,6 +207,13 @@ impl WallpaperSource {
                     .unwrap_or(url);
                 let audio = if *muted { "muted" } else { "audio" };
                 format!("web:{short} ({audio})")
+            }
+            Self::Image { path, fit } => {
+                let file_name = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path);
+                format!("image:{file_name} ({fit})")
             }
         }
     }

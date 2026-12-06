@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Pointed the built-in self-updater default repository (`DEFAULT_GITHUB_REPO`) to `alexvegadev/vesper-engine`.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-06
 
 ### Added
 - Split Windows daemon (`vesper-daemon`), frameless GPU UI + system tray + Quick Switcher HUD (`vesper-ui`), and scriptable CLI (`vesper-cli`) over Named Pipe NDJSON IPC.

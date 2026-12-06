@@ -6,6 +6,7 @@ mod screens;
 mod style;
 mod tray;
 mod widgets;
+mod win32_chrome;
 
 use clap::Parser;
 use iced::daemon;

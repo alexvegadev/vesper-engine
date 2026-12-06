@@ -4764,6 +4764,7 @@ dependencies = [
  "embed-resource",
  "global-hotkey",
  "iced",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::keyboard::key::Named;
+use iced::mouse;
 use iced::widget::{
-    Space, button, canvas, column, container, horizontal_rule, row, text, text_input,
+    Space, button, canvas, column, container, horizontal_rule, mouse_area, row, stack, text,
+    text_input, tooltip, vertical_rule,
 };
 use iced::{
     Alignment, Color, Element, Event, Length, Padding, Size, Subscription, Task, Theme, daemon,
@@ -23,6 +25,7 @@ use crate::monitor_cursor::active_cursor_monitor;
 use crate::screens;
 use crate::style::{self, AppThemeChoice};
 use crate::tray::{ShellAction, ShellEventBridge};
+use crate::win32_chrome::{ResizeEdge, begin_edge_resize};
 
 const HUD_WIDTH: f32 = 640.0;
 const HUD_HEIGHT: f32 = 440.0;
@@ -47,6 +50,14 @@ pub enum Message {
     WindowOpened(window::Id, WindowKind),
     WindowCloseRequested(window::Id),
     HudUnfocused(window::Id),
+    // Frameless ("headless") window chrome actions
+    DragWindow,
+    MinimizeWindow,
+    ToggleMaximizeWindow,
+    MaximizedState(bool),
+    CloseMainWindow,
+    ShowSystemMenu,
+    ResizeWindow(ResizeEdge),
     ShellAction(ShellAction),
     RefreshStatus,
     StatusReceived(Result<Response, String>),
@@ -104,6 +115,8 @@ pub struct VesperApp {
     daemon_online: bool,
 
     // UI state
+    main_maximized: bool,
+    last_titlebar_press: Option<Instant>,
     theme_choice: AppThemeChoice,
     active_tab: NavTab,
     search_query: String,
@@ -135,6 +148,8 @@ impl VesperApp {
             status: None,
             last_message: "Connecting to vesper-daemon...".into(),
             daemon_online: false,
+            main_maximized: false,
+            last_titlebar_press: None,
             theme_choice: AppThemeChoice::VesperMidnight,
             active_tab: NavTab::Library,
             search_query: String::new(),
@@ -249,15 +264,16 @@ impl VesperApp {
         }
 
         let (id, open_task) = window::open(window::Settings {
-            size: Size::new(1120.0, 720.0),
-            min_size: Some(Size::new(820.0, 560.0)),
+            size: Size::new(1140.0, 730.0),
+            min_size: Some(Size::new(860.0, 580.0)),
             position: window::Position::Centered,
-            decorations: true,
-            transparent: false,
+            decorations: false,
+            transparent: true,
             resizable: true,
             exit_on_close_request: false,
             ..Default::default()
         });
+        self.main_maximized = false;
         self.windows.insert(id, WindowKind::Main);
         Task::batch([
             open_task.map(move |wid| Message::WindowOpened(wid, WindowKind::Main)),
@@ -369,6 +385,61 @@ impl VesperApp {
             Message::HudUnfocused(id) => {
                 if self.windows.get(&id) == Some(&WindowKind::QuickSwitcherHud) {
                     return self.close_hud_task();
+                }
+                Task::none()
+            }
+            Message::DragWindow => {
+                let now = Instant::now();
+                let is_double_click = self
+                    .last_titlebar_press
+                    .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(350));
+                if is_double_click {
+                    self.last_titlebar_press = None;
+                    return self.update(Message::ToggleMaximizeWindow);
+                }
+                self.last_titlebar_press = Some(now);
+                if let Some(id) = self.main_window_id() {
+                    return window::drag(id);
+                }
+                Task::none()
+            }
+            Message::MinimizeWindow => {
+                if let Some(id) = self.main_window_id() {
+                    return window::minimize(id, true);
+                }
+                Task::none()
+            }
+            Message::ToggleMaximizeWindow => {
+                if let Some(id) = self.main_window_id() {
+                    return window::toggle_maximize(id)
+                        .chain(window::get_maximized(id).map(Message::MaximizedState));
+                }
+                Task::none()
+            }
+            Message::MaximizedState(max) => {
+                self.main_maximized = max;
+                Task::none()
+            }
+            Message::CloseMainWindow => {
+                if let Some(id) = self.main_window_id() {
+                    return self.update(Message::WindowCloseRequested(id));
+                }
+                Task::none()
+            }
+            Message::ShowSystemMenu => {
+                if let Some(id) = self.main_window_id() {
+                    return window::show_system_menu(id);
+                }
+                Task::none()
+            }
+            Message::ResizeWindow(edge) => {
+                if let Some(id) = self.main_window_id() {
+                    if !self.main_maximized {
+                        return window::run_with_handle(id, move |handle| {
+                            begin_edge_resize(&handle, edge);
+                        })
+                        .discard();
+                    }
                 }
                 Task::none()
             }
@@ -723,8 +794,8 @@ impl VesperApp {
             .map(|b| b.hotkey_label.as_str())
             .unwrap_or("Ctrl+Alt+Space");
 
+        let titlebar = self.view_titlebar();
         let sidebar = self.view_sidebar(hotkey_label);
-        let top_bar = self.view_top_bar();
 
         let screen: Element<'_, Message> = match self.active_tab {
             NavTab::Library => screens::library::view(
@@ -757,104 +828,30 @@ impl VesperApp {
             ),
         };
 
-        let content = column![top_bar, screen]
-            .spacing(16)
-            .padding(Padding::from([16, 22]))
+        let content = container(screen)
+            .padding(Padding::from([18, 22]))
             .width(Length::Fill)
             .height(Length::Fill);
 
-        container(row![sidebar, content].height(Length::Fill))
+        let body = row![sidebar, vertical_rule(1), content]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        let shell = container(column![titlebar, horizontal_rule(1), body].height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(style::app_canvas_bg)
-            .into()
+            .style(style::window_frame(self.main_maximized));
+
+        if self.main_maximized {
+            shell.into()
+        } else {
+            stack![shell, self.view_resize_handles()].into()
+        }
     }
 
-    fn view_sidebar(&self, hotkey_label: &str) -> Element<'_, Message> {
-        let fav_count = self.library.items.iter().filter(|i| i.favorite).count();
-        let total_count = self.library.items.len();
-
-        let brand = column![
-            text("VESPER ENGINE").size(18).style(style::primary_text),
-            text("Live Wallpaper Engine · Win11")
-                .size(11)
-                .style(style::muted_text),
-        ]
-        .spacing(2);
-
-        let nav_btn = |label: String, tab: NavTab| {
-            button(text(label).size(14))
-                .width(Length::Fill)
-                .padding(Padding::from([10, 13]))
-                .style(style::nav_button(self.active_tab == tab))
-                .on_press(Message::SelectTab(tab))
-        };
-
-        let mon_count = self.status.as_ref().map(|s| s.monitors.len()).unwrap_or(0);
-
-        let nav = column![
-            nav_btn(format!("Library ({total_count})"), NavTab::Library),
-            nav_btn(format!("Favorites ({fav_count})"), NavTab::Favorites),
-            nav_btn(format!("Monitors ({mon_count})"), NavTab::Monitors),
-            nav_btn("Settings".into(), NavTab::Settings),
-        ]
-        .spacing(6);
-
-        let quick_switcher_box = container(
-            column![
-                button(text("Quick Switcher HUD").size(13))
-                    .width(Length::Fill)
-                    .padding(Padding::from([9, 12]))
-                    .style(style::subtle_button)
-                    .on_press(Message::ToggleHud),
-                text(format!("Global Hotkey: {hotkey_label}"))
-                    .size(11)
-                    .style(|t| iced::widget::text::Style {
-                        color: Some(style::muted_text_color(t)),
-                    }),
-            ]
-            .spacing(6),
-        )
-        .padding(10)
-        .width(Length::Fill)
-        .style(style::card(false));
-
-        let footer = column![
-            text(&self.last_message)
-                .size(11)
-                .style(|t| iced::widget::text::Style {
-                    color: Some(style::muted_text_color(t)),
-                }),
-            button(text("Quit Vesper UI").size(12))
-                .width(Length::Fill)
-                .padding(Padding::from([8, 10]))
-                .style(style::subtle_button)
-                .on_press(Message::QuitAll),
-        ]
-        .spacing(8);
-
-        container(
-            column![
-                brand,
-                Space::with_height(14),
-                nav,
-                Space::with_height(Length::Fill),
-                quick_switcher_box,
-                horizontal_rule(1),
-                footer,
-            ]
-            .spacing(12)
-            .padding(16),
-        )
-        .width(Length::Fixed(232.0))
-        .height(Length::Fill)
-        .style(style::sidebar_surface)
-        .into()
-    }
-
-    fn view_top_bar(&self) -> Element<'_, Message> {
+    fn view_titlebar(&self) -> Element<'_, Message> {
         let (badge_text, badge_color) = if !self.daemon_online {
-            ("● DAEMON OFFLINE".to_string(), Color::from_rgb(0.92, 0.34, 0.42))
+            ("● OFFLINE".to_string(), Color::from_rgb(0.92, 0.34, 0.42))
         } else if let Some(s) = &self.status {
             if s.paused {
                 let reasons: Vec<String> =
@@ -870,58 +867,258 @@ impl VesperApp {
                 )
             }
         } else {
-            ("◌ CONNECTING...".to_string(), Color::from_rgb(0.55, 0.44, 0.96))
+            ("◌ CONNECTING".to_string(), Color::from_rgb(0.55, 0.44, 0.96))
         };
 
-        let status_pill = container(text(badge_text).size(12).color(badge_color))
-            .padding(Padding::from([5, 11]))
-            .style(style::pill(badge_color));
-
-        let subtitle = self
+        let gpu_hint = self
             .status
             .as_ref()
-            .map(|s| format!("{} · {} · {} display(s)", s.gpu_adapter, s.topology, s.monitors.len()))
-            .unwrap_or_else(|| "Click 'Start Daemon' to animate your Windows desktop".into());
+            .map(|s| format!("{} · {}", s.gpu_adapter, s.topology))
+            .unwrap_or_else(|| "Windows Desktop Engine".into());
 
-        let right_controls: Element<'_, Message> = if self.daemon_online {
+        // Draggable brand + telemetry zone (left-drag moves window, double-click maximizes,
+        // right-click opens native Windows system menu).
+        let drag_zone = mouse_area(
+            row![
+                container(Space::new(9, 9)).style(style::brand_dot),
+                text("VESPER").size(13).style(style::primary_text),
+                text("ENGINE").size(13).style(style::muted_text),
+                Space::with_width(10),
+                container(text(badge_text).size(11).color(badge_color))
+                    .padding(Padding::from([3, 10]))
+                    .style(style::pill(badge_color)),
+                Space::with_width(8),
+                text(gpu_hint).size(11).style(style::muted_text),
+                Space::with_width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .padding(Padding::from([0, 14]))
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .on_press(Message::DragWindow)
+        .on_right_press(Message::ShowSystemMenu);
+
+        // Quick playback controls integrated cleanly into the frameless header
+        let playback_controls: Element<'_, Message> = if self.daemon_online {
             let paused = self.status.as_ref().is_some_and(|s| s.paused);
             row![
-                button(text("Next").size(13))
-                    .padding(Padding::from([8, 15]))
+                button(text("Next").size(12))
+                    .padding(Padding::from([5, 11]))
                     .style(style::subtle_button)
                     .on_press(Message::NextWallpaper),
-                button(text(if paused { "Resume" } else { "Pause" }).size(13))
-                    .padding(Padding::from([8, 16]))
+                button(text(if paused { "Resume" } else { "Pause" }).size(12))
+                    .padding(Padding::from([5, 12]))
                     .style(style::primary_button)
                     .on_press(Message::TogglePause),
             ]
-            .spacing(8)
+            .spacing(6)
+            .align_y(Alignment::Center)
             .into()
         } else {
-            button(text("Start Daemon").size(13))
-                .padding(Padding::from([8, 16]))
+            button(text("Start Daemon").size(12))
+                .padding(Padding::from([5, 12]))
                 .style(style::primary_button)
                 .on_press(Message::StartDaemon)
                 .into()
         };
 
+        let win_controls = row![
+            tooltip(
+                button(text("—").size(12))
+                    .padding(Padding::from([5, 10]))
+                    .style(style::window_control_button)
+                    .on_press(Message::MinimizeWindow),
+                container(text("Minimize").size(11))
+                    .padding(Padding::from([4, 8]))
+                    .style(style::tooltip_box),
+                tooltip::Position::Bottom,
+            ),
+            tooltip(
+                button(text(if self.main_maximized { "❐" } else { "□" }).size(12))
+                    .padding(Padding::from([5, 10]))
+                    .style(style::window_control_button)
+                    .on_press(Message::ToggleMaximizeWindow),
+                container(text(if self.main_maximized { "Restore" } else { "Maximize" }).size(11))
+                    .padding(Padding::from([4, 8]))
+                    .style(style::tooltip_box),
+                tooltip::Position::Bottom,
+            ),
+            tooltip(
+                button(text("✕").size(12))
+                    .padding(Padding::from([5, 10]))
+                    .style(style::window_close_button)
+                    .on_press(Message::CloseMainWindow),
+                container(text("Hide to System Tray").size(11))
+                    .padding(Padding::from([4, 8]))
+                    .style(style::tooltip_box),
+                tooltip::Position::Bottom,
+            ),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
         container(
             row![
-                column![
-                    status_pill,
-                    text(subtitle).size(11).style(|t| iced::widget::text::Style {
-                        color: Some(style::muted_text_color(t)),
-                    }),
-                ]
-                .spacing(5),
-                Space::with_width(Length::Fill),
-                right_controls,
+                drag_zone,
+                playback_controls,
+                Space::with_width(10),
+                vertical_rule(1),
+                Space::with_width(6),
+                win_controls,
+                Space::with_width(8),
             ]
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .height(Length::Fixed(44.0)),
         )
-        .padding(Padding::from([12, 16]))
         .width(Length::Fill)
-        .style(style::top_bar_surface)
+        .height(Length::Fixed(44.0))
+        .style(style::titlebar_surface(self.main_maximized))
+        .into()
+    }
+
+    /// Thin 5px perimeter resize zones so the frameless window resizes smoothly from any edge or corner.
+    fn view_resize_handles(&self) -> Element<'_, Message> {
+        const EDGE: f32 = 5.0;
+        const CORNER: f32 = 10.0;
+
+        let handle = |edge: ResizeEdge, w: Length, h: Length, cursor: mouse::Interaction| {
+            mouse_area(Space::new(w, h))
+                .on_press(Message::ResizeWindow(edge))
+                .interaction(cursor)
+        };
+
+        let top_row = row![
+            handle(
+                ResizeEdge::NorthWest,
+                Length::Fixed(CORNER),
+                Length::Fixed(EDGE),
+                mouse::Interaction::ResizingDiagonallyDown,
+            ),
+            handle(
+                ResizeEdge::North,
+                Length::Fill,
+                Length::Fixed(EDGE),
+                mouse::Interaction::ResizingVertically,
+            ),
+            handle(
+                ResizeEdge::NorthEast,
+                Length::Fixed(CORNER),
+                Length::Fixed(EDGE),
+                mouse::Interaction::ResizingDiagonallyUp,
+            ),
+        ];
+
+        let mid_row = row![
+            handle(
+                ResizeEdge::West,
+                Length::Fixed(EDGE),
+                Length::Fill,
+                mouse::Interaction::ResizingHorizontally,
+            ),
+            Space::new(Length::Fill, Length::Fill),
+            handle(
+                ResizeEdge::East,
+                Length::Fixed(EDGE),
+                Length::Fill,
+                mouse::Interaction::ResizingHorizontally,
+            ),
+        ]
+        .height(Length::Fill);
+
+        let bottom_row = row![
+            handle(
+                ResizeEdge::SouthWest,
+                Length::Fixed(CORNER),
+                Length::Fixed(EDGE),
+                mouse::Interaction::ResizingDiagonallyUp,
+            ),
+            handle(
+                ResizeEdge::South,
+                Length::Fill,
+                Length::Fixed(EDGE),
+                mouse::Interaction::ResizingVertically,
+            ),
+            handle(
+                ResizeEdge::SouthEast,
+                Length::Fixed(CORNER),
+                Length::Fixed(EDGE),
+                mouse::Interaction::ResizingDiagonallyDown,
+            ),
+        ];
+
+        column![top_row, mid_row, bottom_row]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_sidebar(&self, hotkey_label: &str) -> Element<'_, Message> {
+        let fav_count = self.library.items.iter().filter(|i| i.favorite).count();
+        let total_count = self.library.items.len();
+        let mon_count = self.status.as_ref().map(|s| s.monitors.len()).unwrap_or(0);
+
+        let nav_btn = |label: String, tab: NavTab| {
+            button(text(label).size(13))
+                .width(Length::Fill)
+                .padding(Padding::from([10, 13]))
+                .style(style::nav_button(self.active_tab == tab))
+                .on_press(Message::SelectTab(tab))
+        };
+
+        let nav = column![
+            text("WORKSPACE").size(10).style(style::muted_text),
+            nav_btn(format!("Library  ·  {total_count}"), NavTab::Library),
+            nav_btn(format!("Favorites  ·  {fav_count}"), NavTab::Favorites),
+            nav_btn(format!("Monitors  ·  {mon_count}"), NavTab::Monitors),
+            Space::with_height(8),
+            text("SYSTEM").size(10).style(style::muted_text),
+            nav_btn("Settings".into(), NavTab::Settings),
+        ]
+        .spacing(6);
+
+        let quick_switcher_box = container(
+            column![
+                button(text("Quick Switcher HUD").size(12))
+                    .width(Length::Fill)
+                    .padding(Padding::from([9, 12]))
+                    .style(style::subtle_button)
+                    .on_press(Message::ToggleHud),
+                text(format!("Hotkey: {hotkey_label}"))
+                    .size(11)
+                    .style(style::muted_text),
+            ]
+            .spacing(6),
+        )
+        .padding(11)
+        .width(Length::Fill)
+        .style(style::card(false));
+
+        let footer = column![
+            text(&self.last_message).size(11).style(style::muted_text),
+            button(text("Quit Vesper UI").size(12))
+                .width(Length::Fill)
+                .padding(Padding::from([7, 10]))
+                .style(style::subtle_button)
+                .on_press(Message::QuitAll),
+        ]
+        .spacing(8);
+
+        container(
+            column![
+                nav,
+                Space::with_height(Length::Fill),
+                quick_switcher_box,
+                horizontal_rule(1),
+                footer,
+            ]
+            .spacing(12)
+            .padding(14),
+        )
+        .width(Length::Fixed(222.0))
+        .height(Length::Fill)
+        .style(style::sidebar_surface(self.main_maximized))
         .into()
     }
 }

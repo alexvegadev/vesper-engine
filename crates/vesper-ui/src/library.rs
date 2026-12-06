@@ -91,16 +91,17 @@ impl LocalLibrary {
         }
     }
 
-    pub fn save(&self) {
+    /// Non-blocking async save via `tokio::fs` so `update()` never blocks on disk I/O.
+    pub async fn save_async(self) {
         let Some(path) = Self::store_path() else {
             return;
         };
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = tokio::fs::create_dir_all(parent).await;
         }
-        match serde_json::to_string_pretty(self) {
+        match serde_json::to_string_pretty(&self) {
             Ok(json) => {
-                if let Err(err) = fs::write(&path, json) {
+                if let Err(err) = tokio::fs::write(&path, json).await {
                     warn!(path = %path.display(), error = %err, "failed to save library.json");
                 }
             }

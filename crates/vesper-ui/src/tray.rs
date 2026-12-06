@@ -1,5 +1,10 @@
+use std::sync::{Arc, Mutex};
+
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use iced::futures::SinkExt;
+use iced::{Subscription, stream};
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -15,62 +20,35 @@ pub enum ShellAction {
     QuitUi,
 }
 
-/// Shareable IDs used by the `iced` subscription to translate tray/hotkey events into [`ShellAction`]s.
-#[derive(Debug, Clone)]
-pub struct ShellHandles {
-    pub menu_open: MenuId,
-    pub menu_switcher: MenuId,
-    pub menu_next: MenuId,
-    pub menu_pause: MenuId,
-    pub menu_stop_daemon: MenuId,
-    pub menu_quit: MenuId,
-    pub hotkey_switcher_id: Option<u32>,
+/// Shareable event-driven receiver handle for `iced::Subscription`.
+///
+/// Unlike timer polling (`time::every(60ms)`), this wakes the `iced` runtime **only** when
+/// an actual system tray click, tray menu item, or `Ctrl+Alt+Space` global hotkey occurs —
+/// eliminating continuous background UI redraws when idle.
+#[derive(Clone)]
+pub struct ShellEventBridge {
     pub hotkey_label: String,
+    rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<ShellAction>>>>,
 }
 
-impl ShellHandles {
-    /// Drain all pending tray icon, tray menu, and global hotkey events without blocking.
-    pub fn drain_actions(&self) -> Vec<ShellAction> {
-        let mut actions = Vec::new();
-
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.menu_open {
-                actions.push(ShellAction::OpenMainWindow);
-            } else if ev.id == self.menu_switcher {
-                actions.push(ShellAction::ToggleQuickSwitcher);
-            } else if ev.id == self.menu_next {
-                actions.push(ShellAction::NextWallpaper);
-            } else if ev.id == self.menu_pause {
-                actions.push(ShellAction::TogglePause);
-            } else if ev.id == self.menu_stop_daemon {
-                actions.push(ShellAction::StopDaemon);
-            } else if ev.id == self.menu_quit {
-                actions.push(ShellAction::QuitUi);
-            }
-        }
-
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            match ev {
-                TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                } => actions.push(ShellAction::OpenMainWindow),
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } => actions.push(ShellAction::ToggleQuickSwitcher),
-                _ => {}
-            }
-        }
-
-        while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-            if ev.state == HotKeyState::Pressed && self.hotkey_switcher_id == Some(ev.id) {
-                actions.push(ShellAction::ToggleQuickSwitcher);
-            }
-        }
-
-        actions
+impl ShellEventBridge {
+    /// Declarative `iced` subscription that awaits shell actions with zero idle polling.
+    pub fn subscription(&self) -> Subscription<ShellAction> {
+        let rx_slot = self.rx.clone();
+        Subscription::run_with_id(
+            "vesper-shell-event-bridge",
+            stream::channel(16, move |mut output| async move {
+                let rx_opt = rx_slot.lock().ok().and_then(|mut g| g.take());
+                let Some(mut rx) = rx_opt else {
+                    std::future::pending::<()>().await;
+                    return;
+                };
+                while let Some(action) = rx.recv().await {
+                    let _ = output.send(action).await;
+                }
+                std::future::pending::<()>().await;
+            }),
+        )
     }
 }
 
@@ -80,12 +58,12 @@ impl ShellHandles {
 pub struct TrayAndHotkeyGuard {
     _tray_icon: Option<TrayIcon>,
     _hotkey_manager: Option<GlobalHotKeyManager>,
-    pub handles: ShellHandles,
+    pub bridge: ShellEventBridge,
 }
 
 impl TrayAndHotkeyGuard {
-    /// Initialize the Windows system tray icon and register the global Quick Switcher hotkey
-    /// (`Ctrl+Alt+Space`). Failures are logged gracefully so the UI still launches cleanly.
+    /// Initialize the Windows system tray icon, register `Ctrl+Alt+Space`, and wire
+    /// event-driven listeners into a Tokio unbounded channel consumed by `iced`.
     pub fn init() -> Self {
         let menu = Menu::new();
         let item_open = MenuItem::new("Open Vesper Engine", true, None);
@@ -144,21 +122,110 @@ impl TrayAndHotkeyGuard {
             }
         };
 
+        let (tx, rx) = mpsc::unbounded_channel::<ShellAction>();
+
+        // Event-driven listeners: block natively on OS/channel events and ONLY emit
+        // when the user clicks the tray icon, chooses a menu item, or presses the hotkey.
+        spawn_menu_listener(
+            tx.clone(),
+            item_open.id().clone(),
+            item_switcher.id().clone(),
+            item_next.id().clone(),
+            item_pause.id().clone(),
+            item_stop_daemon.id().clone(),
+            item_quit.id().clone(),
+        );
+        spawn_tray_click_listener(tx.clone());
+        if let Some(hotkey_id) = hotkey_switcher_id {
+            spawn_hotkey_listener(tx, hotkey_id);
+        }
+
         Self {
             _tray_icon: tray_icon,
             _hotkey_manager: hotkey_manager,
-            handles: ShellHandles {
-                menu_open: item_open.id().clone(),
-                menu_switcher: item_switcher.id().clone(),
-                menu_next: item_next.id().clone(),
-                menu_pause: item_pause.id().clone(),
-                menu_stop_daemon: item_stop_daemon.id().clone(),
-                menu_quit: item_quit.id().clone(),
-                hotkey_switcher_id,
+            bridge: ShellEventBridge {
                 hotkey_label,
+                rx: Arc::new(Mutex::new(Some(rx))),
             },
         }
     }
+}
+
+fn spawn_menu_listener(
+    tx: mpsc::UnboundedSender<ShellAction>,
+    menu_open: MenuId,
+    menu_switcher: MenuId,
+    menu_next: MenuId,
+    menu_pause: MenuId,
+    menu_stop_daemon: MenuId,
+    menu_quit: MenuId,
+) {
+    let _ = std::thread::Builder::new()
+        .name("vesper-tray-menu-rx".into())
+        .spawn(move || {
+            let receiver = MenuEvent::receiver();
+            while let Ok(ev) = receiver.recv() {
+                let action = if ev.id == menu_open {
+                    ShellAction::OpenMainWindow
+                } else if ev.id == menu_switcher {
+                    ShellAction::ToggleQuickSwitcher
+                } else if ev.id == menu_next {
+                    ShellAction::NextWallpaper
+                } else if ev.id == menu_pause {
+                    ShellAction::TogglePause
+                } else if ev.id == menu_stop_daemon {
+                    ShellAction::StopDaemon
+                } else if ev.id == menu_quit {
+                    ShellAction::QuitUi
+                } else {
+                    continue;
+                };
+                if tx.send(action).is_err() {
+                    break;
+                }
+            }
+        });
+}
+
+fn spawn_tray_click_listener(tx: mpsc::UnboundedSender<ShellAction>) {
+    let _ = std::thread::Builder::new()
+        .name("vesper-tray-click-rx".into())
+        .spawn(move || {
+            let receiver = TrayIconEvent::receiver();
+            while let Ok(ev) = receiver.recv() {
+                let action = match ev {
+                    TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => ShellAction::OpenMainWindow,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } => ShellAction::ToggleQuickSwitcher,
+                    _ => continue,
+                };
+                if tx.send(action).is_err() {
+                    break;
+                }
+            }
+        });
+}
+
+fn spawn_hotkey_listener(tx: mpsc::UnboundedSender<ShellAction>, switcher_id: u32) {
+    let _ = std::thread::Builder::new()
+        .name("vesper-hotkey-rx".into())
+        .spawn(move || {
+            let receiver = GlobalHotKeyEvent::receiver();
+            while let Ok(ev) = receiver.recv() {
+                if ev.state == HotKeyState::Pressed
+                    && ev.id == switcher_id
+                    && tx.send(ShellAction::ToggleQuickSwitcher).is_err()
+                {
+                    break;
+                }
+            }
+        });
 }
 
 /// Generate a crisp 32×32 RGBA twilight-aurora emblem for the Windows notification area.
@@ -179,12 +246,10 @@ fn generate_vesper_tray_icon() -> Result<Icon, tray_icon::BadIcon> {
                 let edge_aa = (outer_r - dist).clamp(0.0, 1.0);
                 let t = (x as f32 + y as f32) / ((SIZE * 2) as f32);
 
-                // Midnight indigo disc with emerald-to-violet aurora crescent highlight
                 let mut r = 24.0 + t * 54.0;
                 let mut g = 22.0 + (1.0 - t) * 45.0;
                 let mut b = 68.0 + t * 110.0;
 
-                // Stylized V / aurora ribbon inside the orb
                 let v_dist = ((dx.abs() * 1.15 - (dy + 4.5)).abs()).min(99.0);
                 if dy > -7.0 && dy < 9.0 && v_dist < 2.6 {
                     let glow = 1.0 - (v_dist / 2.6);

@@ -5,6 +5,7 @@ use iced::widget::{
     toggler,
 };
 use iced::{Alignment, Color, Element, Length, Padding};
+use vesper_catalog::{InstallMode, UpdateCheckResult};
 use vesper_protocol::{BatteryPolicy, DaemonStatus, VideoFit};
 
 use crate::app::Message;
@@ -102,7 +103,11 @@ pub fn view<'a>(
     video_fit: VideoFit,
     fps_slider: u32,
     volume_slider: u8,
+    install_mode: InstallMode,
     update_status: &'a str,
+    available_update: Option<&'a UpdateCheckResult>,
+    update_checking: bool,
+    update_installing: bool,
 ) -> Element<'a, Message> {
     let policy = status
         .map(|s| s.watcher.policy.clone())
@@ -383,26 +388,56 @@ pub fn view<'a>(
             .spacing(12)
             .align_y(Alignment::Center),
             text(format!(
-                "Hotkey: {hotkey_label} | Pipe: \\\\.\\pipe\\{pipe_name} | v{} | {update_status}",
+                "Hotkey: {hotkey_label} | Pipe: \\\\.\\pipe\\{pipe_name} | v{} ({install_mode}) | {update_status}",
                 env!("CARGO_PKG_VERSION")
             ))
             .size(11)
             .style(style::muted_text),
-            row![
-                button(text("Start Daemon").size(12).font(style::font_semibold()))
-                    .padding(Padding::from([8, 16]))
-                    .style(style::primary_button)
-                    .on_press(Message::StartDaemon),
-                button(text("Check for Updates").size(12).font(style::font_medium()))
+            {
+                let mut actions = row![
+                    button(text("Start Daemon").size(12).font(style::font_semibold()))
+                        .padding(Padding::from([8, 16]))
+                        .style(style::primary_button)
+                        .on_press(Message::StartDaemon),
+                    button(
+                        text(if update_checking {
+                            "Checking..."
+                        } else {
+                            "Check for Updates"
+                        })
+                        .size(12)
+                        .font(style::font_medium())
+                    )
                     .padding(Padding::from([8, 15]))
                     .style(style::subtle_button)
-                    .on_press(Message::CheckForUpdates),
-                button(text("Stop Daemon").size(12).font(style::font_medium()))
-                    .padding(Padding::from([8, 15]))
-                    .style(style::danger_subtle_button)
-                    .on_press(Message::StopDaemon),
-            ]
-            .spacing(10),
+                    .on_press_maybe(
+                        (!update_checking && !update_installing).then_some(Message::CheckForUpdates)
+                    ),
+                ]
+                .spacing(10);
+
+                if let Some(upd) = available_update.filter(|u| u.update_available) {
+                    let install_label = if update_installing {
+                        format!("Installing v{}...", upd.latest_version)
+                    } else {
+                        format!("Download & Install v{}", upd.latest_version)
+                    };
+                    actions = actions.push(
+                        button(text(install_label).size(12).font(style::font_semibold()))
+                            .padding(Padding::from([8, 16]))
+                            .style(style::primary_button)
+                            .on_press_maybe((!update_installing).then_some(Message::InstallUpdate)),
+                    );
+                }
+
+                actions = actions.push(
+                    button(text("Stop Daemon").size(12).font(style::font_medium()))
+                        .padding(Padding::from([8, 15]))
+                        .style(style::danger_subtle_button)
+                        .on_press(Message::StopDaemon),
+                );
+                actions
+            },
         ]
         .spacing(13),
     )

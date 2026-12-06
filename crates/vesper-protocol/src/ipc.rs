@@ -57,6 +57,13 @@ pub enum Request {
         #[serde(default = "default_muted")]
         muted: bool,
     },
+    ApplyWeb {
+        url: String,
+        #[serde(default)]
+        target: TargetMonitor,
+        #[serde(default = "default_muted")]
+        muted: bool,
+    },
     Next {
         #[serde(default)]
         target: TargetMonitor,
@@ -83,6 +90,13 @@ pub enum Request {
         pause_on_quns_busy: Option<bool>,
         pause_on_session_lock: Option<bool>,
         battery_policy: Option<BatteryPolicy>,
+    },
+    SetAudioPolicy {
+        loopback_enabled: Option<bool>,
+        auto_mute_on_external_audio: Option<bool>,
+    },
+    SetAutoTheme {
+        enabled: bool,
     },
     Shutdown,
 }

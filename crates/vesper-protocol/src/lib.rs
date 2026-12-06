@@ -8,7 +8,7 @@ pub use ipc::{
     decode_line, encode_line, pipe_path,
 };
 pub use types::{
-    BatteryPolicy, DaemonStatus, HostMode, MonitorId, MonitorInfo, PauseReason, Rect, ShaderInfo,
-    TargetMonitor, TopologyKind, VideoFit, WallpaperAssignment, WallpaperSource, WatcherPolicy,
-    WatcherStatus,
+    AudioPolicy, AudioStatus, BatteryPolicy, DaemonStatus, HostMode, MonitorId, MonitorInfo,
+    PaletteInfo, PauseReason, Rect, ShaderInfo, TargetMonitor, ThemePolicy, TopologyKind, VideoFit,
+    WallpaperAssignment, WallpaperSource, WatcherPolicy, WatcherStatus,
 };

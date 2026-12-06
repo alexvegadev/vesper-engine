@@ -236,10 +236,109 @@ pub fn view<'a>(
     .width(Length::Fill)
     .style(style::card(false));
 
-    // 3. Appearance & System Integration Card
+    // 3. WASAPI Audio Reactivity & Auto-Mute Card
+    let audio_policy = status
+        .map(|s| s.audio.policy.clone())
+        .unwrap_or_default();
+    let audio_level_pct = status.map(|s| s.audio.level * 100.0).unwrap_or(0.0);
+    let audio_telemetry = if let Some(s) = status {
+        let ext = s
+            .audio
+            .external_audio_app
+            .as_deref()
+            .unwrap_or("none");
+        format!(
+            "WASAPI loopback: {} · Bass {:.0}% · Mid {:.0}% · Treble {:.0}% · External audio: {ext}{}",
+            if s.audio.loopback_active { "active" } else { "idle" },
+            s.audio.bass * 100.0,
+            s.audio.mid * 100.0,
+            s.audio.treble * 100.0,
+            if s.audio.auto_muted { " (auto-muted)" } else { "" }
+        )
+    } else {
+        "Start vesper-daemon to view real-time WASAPI audio telemetry.".into()
+    };
+
+    let audio_card = container(
+        column![
+            row![
+                text("WASAPI Audio Reactivity & Auto-Mute").size(16),
+                Space::with_width(Length::Fill),
+                text(format!("Level: {audio_level_pct:.0}%"))
+                    .size(12)
+                    .style(style::primary_text),
+            ]
+            .align_y(Alignment::Center),
+            progress_bar(0.0..=100.0, audio_level_pct)
+                .height(Length::Fixed(6.0))
+                .style(style::clean_progress_bar),
+            text(audio_telemetry).size(12).style(style::muted_text),
+            horizontal_rule(1),
+            toggler(audio_policy.loopback_enabled)
+                .label("Enable WASAPI loopback + FFT capture for audio-reactive shaders")
+                .on_toggle(Message::ToggleAudioLoopback)
+                .style(style::clean_toggler)
+                .size(18),
+            toggler(audio_policy.auto_mute_on_external_audio)
+                .label("Auto-mute wallpaper audio whenever another application plays sound")
+                .on_toggle(Message::ToggleAudioAutoMute)
+                .style(style::clean_toggler)
+                .size(18),
+        ]
+        .spacing(11),
+    )
+    .padding(18)
+    .width(Length::Fill)
+    .style(style::card(false));
+
+    // 4. Appearance, WCAG Auto-Theming & Daemon Card
+    let palette = status.map(|s| s.palette.clone()).unwrap_or_default();
+    let auto_theme_dwm = status
+        .map(|s| s.theme_policy.auto_theme_dwm)
+        .unwrap_or(false);
+    let accent_color = iced::Color::from_rgb8(
+        palette.accent_rgb[0],
+        palette.accent_rgb[1],
+        palette.accent_rgb[2],
+    );
+    let palette_swatch = container(Space::new(28, 28)).style(move |_t| container::Style {
+        background: Some(iced::Background::Color(accent_color)),
+        border: iced::Border {
+            color: iced::Color::from_rgba(1.0, 1.0, 1.0, 0.35),
+            width: 1.0,
+            radius: iced::border::Radius::new(8.0),
+        },
+        ..Default::default()
+    });
+
     let appearance_card = container(
         column![
-            text("Appearance, Hotkey & Daemon").size(16),
+            text("Appearance, WCAG Auto-Theming & Daemon").size(16),
+            row![
+                palette_swatch,
+                column![
+                    text(format!("Extracted Accent: {}", palette.accent_hex)).size(13),
+                    text(format!(
+                        "WCAG 2.1 Contrast — Dark: {:.1}:1 ({}) · Light: {:.1}:1 ({}) · DWM Sync: {}",
+                        palette.contrast_on_dark,
+                        if palette.wcag_aa_dark { "AA Pass" } else { "Low" },
+                        palette.contrast_on_light,
+                        if palette.wcag_aa_light { "AA Pass" } else { "Low" },
+                        if palette.synced_to_dwm { "Active" } else { "Off" }
+                    ))
+                    .size(11)
+                    .style(style::muted_text),
+                ]
+                .spacing(2),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            toggler(auto_theme_dwm)
+                .label("Sync WCAG accent to Windows DWM (restores original accent on exit)")
+                .on_toggle(Message::ToggleAutoThemeDwm)
+                .style(style::clean_toggler)
+                .size(18),
+            horizontal_rule(1),
             row![
                 text("Interface Theme")
                     .size(13)
@@ -258,9 +357,7 @@ pub fn view<'a>(
                 "Quick Switcher Hotkey: {hotkey_label} · Named Pipe: \\\\.\\pipe\\{pipe_name}"
             ))
             .size(12)
-            .style(|t| iced::widget::text::Style {
-                color: Some(style::muted_text_color(t)),
-            }),
+            .style(style::muted_text),
             row![
                 button(text("Start Daemon").size(13))
                     .padding(Padding::from([8, 16]))
@@ -280,7 +377,7 @@ pub fn view<'a>(
     .style(style::card(false));
 
     scrollable(
-        column![perf_card, watcher_card, appearance_card]
+        column![perf_card, watcher_card, audio_card, appearance_card]
             .spacing(14)
             .padding(Padding {
                 top: 2.0,

@@ -57,6 +57,17 @@ pub fn view<'a>(
         tooltip::Position::Bottom,
     );
 
+    let add_web_btn = tooltip(
+        button(text("+ Web").size(13))
+            .padding(Padding::from([10, 14]))
+            .style(style::subtle_button)
+            .on_press(Message::PickWebFile),
+        container(text("Import an interactive local HTML / WebGL wallpaper").size(12))
+            .padding(Padding::from([5, 9]))
+            .style(style::tooltip_box),
+        tooltip::Position::Bottom,
+    );
+
     let filter_bar: Element<'a, Message> = if favorites_only {
         row![
             text("Pinned Favorites").size(14),
@@ -77,6 +88,7 @@ pub fn view<'a>(
             chip("All", LibraryFilter::All),
             chip("Shaders", LibraryFilter::Shaders),
             chip("Videos", LibraryFilter::Videos),
+            chip("Web", LibraryFilter::Web),
             Space::with_width(Length::Fill),
             view_target_monitor_chips(status, selected_target),
         ]
@@ -86,7 +98,7 @@ pub fn view<'a>(
     };
 
     let toolbar = column![
-        row![search, add_video_btn, scan_folder_btn]
+        row![search, add_video_btn, add_web_btn, scan_folder_btn]
             .spacing(10)
             .align_y(Alignment::Center),
         filter_bar,
@@ -216,6 +228,8 @@ fn view_card<'a>(
 
     let badge_color = if item.is_video() {
         Color::from_rgb(0.58, 0.44, 0.98)
+    } else if item.is_web() {
+        Color::from_rgb(0.28, 0.66, 0.99)
     } else {
         Color::from_rgb(0.16, 0.85, 0.69)
     };

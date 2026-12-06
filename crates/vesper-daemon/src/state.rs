@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use vesper_protocol::{
-    BatteryPolicy, DaemonStatus, HostMode, MonitorId, MonitorInfo, PROTOCOL_VERSION, PauseReason,
-    TargetMonitor, TopologyKind, VideoFit, WallpaperAssignment, WallpaperSource, WatcherPolicy,
-    WatcherStatus,
+    AudioPolicy, AudioStatus, BatteryPolicy, DaemonStatus, HostMode, MonitorId, MonitorInfo,
+    PROTOCOL_VERSION, PaletteInfo, PauseReason, TargetMonitor, ThemePolicy, TopologyKind, VideoFit,
+    WallpaperAssignment, WallpaperSource, WatcherPolicy, WatcherStatus,
 };
-use vesper_render::{DEFAULT_SHADER_ID, builtin_shaders, find_builtin_shader};
+use vesper_render::{
+    DEFAULT_SHADER_ID, builtin_shaders, find_builtin_shader, normalize_web_wallpaper_url,
+};
+use vesper_theme::{build_palette_info, palette_for_shader};
 use vesper_watcher::WatcherDecision;
 
 /// Persistent user configuration stored in `%APPDATA%\vesper-engine\config.toml`.
@@ -27,6 +30,10 @@ pub struct PersistentConfig {
     pub monitor_sources: BTreeMap<String, WallpaperSource>,
     #[serde(default)]
     pub watcher_policy: WatcherPolicy,
+    #[serde(default)]
+    pub audio_policy: AudioPolicy,
+    #[serde(default)]
+    pub theme_policy: ThemePolicy,
 }
 
 fn default_fps() -> u32 {
@@ -56,6 +63,8 @@ impl Default for PersistentConfig {
             default_source: default_source(),
             monitor_sources: BTreeMap::new(),
             watcher_policy: WatcherPolicy::default(),
+            audio_policy: AudioPolicy::default(),
+            theme_policy: ThemePolicy::default(),
         }
     }
 }
@@ -128,6 +137,7 @@ pub struct DaemonState {
     pub frame_count: u64,
     pub volume: f32,
     pub muted: bool,
+    pub palette: PaletteInfo,
     pub pause_reasons: BTreeSet<PauseReason>,
     pub monitors: Vec<MonitorInfo>,
     pub assignments: BTreeMap<MonitorId, WallpaperSource>,
@@ -161,6 +171,7 @@ impl DaemonState {
             frame_count: 0,
             volume,
             muted,
+            palette: build_palette_info(palette_for_shader(DEFAULT_SHADER_ID), false),
             pause_reasons: BTreeSet::new(),
             monitors: Vec::new(),
             assignments: BTreeMap::new(),
@@ -291,6 +302,36 @@ impl DaemonState {
         self.apply_source(target, source)
     }
 
+    /// Assign an interactive HTML/WebGL wallpaper via Edge WebView2.
+    pub fn apply_web(
+        &mut self,
+        target: &TargetMonitor,
+        raw_url: &str,
+        muted: bool,
+    ) -> Result<Vec<(MonitorId, WallpaperSource)>, String> {
+        let normalized = normalize_web_wallpaper_url(raw_url).map_err(|e| e.to_string())?;
+        let source = WallpaperSource::Web {
+            url: normalized,
+            muted,
+        };
+        self.apply_source(target, source)
+    }
+
+    /// Compute the primary display's dominant accent RGB when a shader is active.
+    pub fn primary_shader_accent(&self) -> Option<[u8; 3]> {
+        let primary_id = self
+            .monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .or_else(|| self.monitors.first())
+            .map(|m| &m.id)?;
+        match self.assignments.get(primary_id) {
+            Some(WallpaperSource::Shader { id }) => Some(palette_for_shader(id)),
+            Some(WallpaperSource::Web { .. }) => Some([72, 168, 255]),
+            _ => None,
+        }
+    }
+
     fn apply_source(
         &mut self,
         target: &TargetMonitor,
@@ -406,7 +447,37 @@ impl DaemonState {
         self.config.watcher_policy.clone()
     }
 
-    pub fn snapshot(&self, backend_name: &str, watcher: WatcherStatus) -> DaemonStatus {
+    pub fn update_audio_policy(
+        &mut self,
+        loopback_enabled: Option<bool>,
+        auto_mute_on_external_audio: Option<bool>,
+    ) -> AudioPolicy {
+        if let Some(v) = loopback_enabled {
+            self.config.audio_policy.loopback_enabled = v;
+        }
+        if let Some(v) = auto_mute_on_external_audio {
+            self.config.audio_policy.auto_mute_on_external_audio = v;
+        }
+        if self.persist_enabled {
+            self.config.save();
+        }
+        self.config.audio_policy.clone()
+    }
+
+    pub fn set_auto_theme_dwm(&mut self, enabled: bool) -> ThemePolicy {
+        self.config.theme_policy.auto_theme_dwm = enabled;
+        if self.persist_enabled {
+            self.config.save();
+        }
+        self.config.theme_policy.clone()
+    }
+
+    pub fn snapshot(
+        &self,
+        backend_name: &str,
+        watcher: WatcherStatus,
+        audio: AudioStatus,
+    ) -> DaemonStatus {
         let assignments = self
             .monitors
             .iter()
@@ -436,6 +507,9 @@ impl DaemonState {
             paused: self.is_paused(),
             pause_reasons: self.pause_reasons.clone(),
             watcher,
+            audio,
+            palette: self.palette.clone(),
+            theme_policy: self.config.theme_policy.clone(),
             monitors: self.monitors.clone(),
             assignments,
         }
@@ -454,6 +528,7 @@ fn is_source_valid(src: &WallpaperSource) -> bool {
     match src {
         WallpaperSource::Shader { id } => find_builtin_shader(id).is_some(),
         WallpaperSource::Video { path, .. } => Path::new(path).exists(),
+        WallpaperSource::Web { url, .. } => normalize_web_wallpaper_url(url).is_ok(),
     }
 }
 
@@ -585,9 +660,19 @@ mod tests {
 
         let updates = state
             .next_shader(&TargetMonitor::Id(disp2.clone()))
-            .expect("cycle display 2");
+            .expect("cycle display 2 to spectrum");
         assert_eq!(
             updates[0].1,
+            WallpaperSource::Shader {
+                id: "vesper-spectrum".into()
+            }
+        );
+
+        let wrapped = state
+            .next_shader(&TargetMonitor::Id(disp2.clone()))
+            .expect("wrap display 2 back to aurora");
+        assert_eq!(
+            wrapped[0].1,
             WallpaperSource::Shader {
                 id: "vesper-aurora".into()
             }

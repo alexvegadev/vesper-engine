@@ -9,6 +9,9 @@ use vesper_protocol::{VideoFit, WallpaperSource};
 /// Supported local video extensions when adding files or scanning folders.
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov", "wmv", "m4v"];
 
+/// Supported local web wallpaper extensions.
+pub const WEB_EXTENSIONS: &[&str] = &["html", "htm"];
+
 /// Visual category filter for the library grid and Quick Switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LibraryFilter {
@@ -17,6 +20,7 @@ pub enum LibraryFilter {
     Favorites,
     Shaders,
     Videos,
+    Web,
 }
 
 /// One wallpaper entry stored in the user's local library.
@@ -38,10 +42,15 @@ impl LibraryItem {
         matches!(self.source, WallpaperSource::Video { .. })
     }
 
+    pub fn is_web(&self) -> bool {
+        matches!(self.source, WallpaperSource::Web { .. })
+    }
+
     pub fn kind_badge(&self) -> &'static str {
         match self.source {
             WallpaperSource::Shader { .. } => "WGSL SHADER",
             WallpaperSource::Video { .. } => "D3D11VA VIDEO",
+            WallpaperSource::Web { .. } => "WEBVIEW2 HTML",
         }
     }
 }
@@ -160,6 +169,35 @@ impl LocalLibrary {
         Some(item)
     }
 
+    /// Add a local HTML/WebGL wallpaper entry to the library.
+    pub fn add_web_file(&mut self, path: &Path) -> Option<LibraryItem> {
+        let normalized = normalize_path_string(path);
+        let id = format!("web:{}", normalized.to_ascii_lowercase());
+        if self.items.iter().any(|i| i.id == id) {
+            return None;
+        }
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Web Wallpaper")
+            .replace(['_', '-'], " ");
+        let item = LibraryItem {
+            id,
+            title,
+            subtitle: format!("HTML/WebGL · {normalized}"),
+            source: WallpaperSource::Web {
+                url: normalized,
+                muted: true,
+            },
+            favorite: false,
+            builtin: false,
+            accent_rgb: [72, 168, 255],
+            added_epoch_secs: now_epoch_secs(),
+        };
+        self.items.push(item.clone());
+        Some(item)
+    }
+
     /// Scan a directory (1 level deep) and import all supported video files.
     pub fn scan_folder(&mut self, dir: &Path, fit: VideoFit) -> usize {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -208,8 +246,9 @@ impl LocalLibrary {
             .filter(|item| match filter {
                 LibraryFilter::All => true,
                 LibraryFilter::Favorites => item.favorite,
-                LibraryFilter::Shaders => !item.is_video(),
+                LibraryFilter::Shaders => !item.is_video() && !item.is_web(),
                 LibraryFilter::Videos => item.is_video(),
+                LibraryFilter::Web => item.is_web(),
             })
             .filter(|item| {
                 if q.is_empty() {
@@ -296,13 +335,25 @@ fn default_builtin_items() -> Vec<LibraryItem> {
         LibraryItem {
             id: "shader:vesper-dusk".into(),
             title: "Vesper Dusk".into(),
-            subtitle: "Warm sunset gradient with drifting horizon glow and layered hills.".into(),
+            subtitle: "Warm twilight gradient with bass-pulsing sun and parallax hills.".into(),
             source: WallpaperSource::Shader {
                 id: "vesper-dusk".into(),
             },
             favorite: false,
             builtin: true,
             accent_rgb: [240, 118, 76],
+            added_epoch_secs: 0,
+        },
+        LibraryItem {
+            id: "shader:vesper-spectrum".into(),
+            title: "Audio Spectrum".into(),
+            subtitle: "Real-time 16-band WASAPI FFT neon visualizer with floor reflection.".into(),
+            source: WallpaperSource::Shader {
+                id: "vesper-spectrum".into(),
+            },
+            favorite: true,
+            builtin: true,
+            accent_rgb: [168, 98, 255],
             added_epoch_secs: 0,
         },
     ]
@@ -315,9 +366,9 @@ mod tests {
     #[test]
     fn default_library_seeds_builtin_shaders_and_protects_them() {
         let mut lib = LocalLibrary::default();
-        assert_eq!(lib.items.len(), 3);
+        assert_eq!(lib.items.len(), 4);
         assert!(!lib.remove_item("shader:vesper-aurora"));
-        assert_eq!(lib.items.len(), 3);
+        assert_eq!(lib.items.len(), 4);
     }
 
     #[test]
@@ -330,14 +381,14 @@ mod tests {
 
         assert_eq!(lib.toggle_favorite(&added.id), Some(true));
         let favs = lib.filtered(LibraryFilter::Favorites, "", false);
-        assert_eq!(favs.len(), 2); // vesper-aurora + neon rain
+        assert_eq!(favs.len(), 3); // vesper-aurora + vesper-spectrum + neon rain
 
-        let search = lib.filtered(LibraryFilter::All, "neon", true);
+        let search = lib.filtered(LibraryFilter::All, "neon rain", true);
         assert_eq!(search.len(), 1);
         assert_eq!(search[0].id, added.id);
 
         assert!(lib.remove_item(&added.id));
-        assert_eq!(lib.items.len(), 3);
+        assert_eq!(lib.items.len(), 4);
     }
 
     #[test]

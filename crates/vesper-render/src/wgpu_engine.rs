@@ -1,15 +1,20 @@
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
+use raw_window_handle::RawWindowHandle;
 use tracing::{debug, info, warn};
 use vesper_protocol::{MonitorId, VideoFit, WallpaperSource};
+use vesper_theme::extract_dominant_accent_bgra;
 use wgpu::util::DeviceExt;
 
 use crate::backend::{FrameMetrics, RenderBackend, SurfaceAttachSpec};
 use crate::shaders::{
-    DEFAULT_SHADER_ID, ShaderUniforms, builtin_shaders, find_builtin_shader, full_wgsl_source,
+    DEFAULT_SHADER_ID, ReactiveFrameInput, ShaderUniforms, builtin_shaders, find_builtin_shader,
+    full_wgsl_source,
 };
 use crate::video_mf::MfVideoPlayer;
+use crate::webview::{WebView2Manager, normalize_web_wallpaper_url};
 use crate::RenderError;
 
 /// Information about the active `wgpu` GPU adapter.
@@ -113,6 +118,7 @@ struct SharedVideoStream {
 
 struct MonitorSurface {
     monitor_id: MonitorId,
+    hwnd_raw: isize,
     monitor_index: f32,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -124,7 +130,8 @@ struct MonitorSurface {
 }
 
 /// Multi-monitor `wgpu` composite renderer sharing a single DirectX 12 `Instance`, `Adapter`,
-/// `Device`, `Queue`, shader pipeline cache, and Media Foundation video decoder pool across all displays.
+/// `Device`, `Queue`, shader pipeline cache, Media Foundation video decoder pool, and
+/// Edge WebView2 STA manager across all displays.
 pub struct WgpuShaderBackend {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -140,7 +147,11 @@ pub struct WgpuShaderBackend {
     video_sampler: wgpu::Sampler,
     video_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     videos: HashMap<String, SharedVideoStream>,
+    webview: WebView2Manager,
     surfaces: Vec<MonitorSurface>,
+    reactive_input: ReactiveFrameInput,
+    latest_video_accent: Option<[u8; 3]>,
+    last_palette_sample: Instant,
     paused: bool,
     volume: f32,
     global_muted: bool,
@@ -289,7 +300,11 @@ impl WgpuShaderBackend {
             video_sampler,
             video_pipelines: HashMap::new(),
             videos: HashMap::new(),
+            webview: WebView2Manager::start(),
             surfaces: Vec::new(),
+            reactive_input: ReactiveFrameInput::default(),
+            latest_video_accent: None,
+            last_palette_sample: Instant::now() - Duration::from_secs(10),
             paused: false,
             volume: 0.5,
             global_muted: true,
@@ -320,8 +335,19 @@ impl WgpuShaderBackend {
         self.videos.len()
     }
 
+    /// Update live audio FFT spectrum & cursor parallax inputs before rendering the next frame.
+    pub fn set_reactive_input(&mut self, input: ReactiveFrameInput) {
+        self.reactive_input = input;
+    }
+
+    /// Take the latest dominant RGB accent sampled from an active video wallpaper frame.
+    pub fn take_video_accent(&mut self) -> Option<[u8; 3]> {
+        self.latest_video_accent.take()
+    }
+
     /// Drop all presentation surfaces. MUST be called before destroying the underlying Win32 HWNDs.
     pub fn clear_surfaces(&mut self) {
+        self.webview.detach_all();
         self.surfaces.clear();
         self.videos.clear();
     }
@@ -335,6 +361,7 @@ impl WgpuShaderBackend {
         &mut self,
         specs: &[SurfaceAttachSpec],
     ) -> Result<(), RenderError> {
+        self.webview.detach_all();
         self.surfaces.clear();
         for (idx, spec) in specs.iter().enumerate() {
             let target = wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -353,7 +380,7 @@ impl WgpuShaderBackend {
         Ok(())
     }
 
-    /// Assign a wallpaper source (WGSL shader or local video) to a monitor (or all monitors if `None`).
+    /// Assign a wallpaper source (WGSL shader, local video, or WebView2 HTML/WebGL) to a monitor.
     pub fn set_source(
         &mut self,
         monitor_id: Option<&MonitorId>,
@@ -382,10 +409,33 @@ impl WgpuShaderBackend {
                 let effective_muted = self.global_muted || *muted;
                 self.ensure_video_stream(path, effective_muted)?;
             }
+            WallpaperSource::Web { url, .. } => {
+                let _ = normalize_web_wallpaper_url(url)?;
+            }
         }
 
+        let paused = self.paused;
         for surface in &mut self.surfaces {
             if monitor_id.is_none_or(|id| &surface.monitor_id == id) {
+                match source {
+                    WallpaperSource::Web { url, muted } => {
+                        let norm = normalize_web_wallpaper_url(url)?;
+                        self.webview.attach(
+                            surface.monitor_id.clone(),
+                            surface.hwnd_raw,
+                            surface.config.width,
+                            surface.config.height,
+                            norm,
+                            *muted,
+                            paused,
+                        );
+                    }
+                    _ => {
+                        if matches!(surface.source, WallpaperSource::Web { .. }) {
+                            self.webview.detach(&surface.monitor_id);
+                        }
+                    }
+                }
                 surface.source = source.clone();
             }
         }
@@ -465,7 +515,12 @@ impl WgpuShaderBackend {
         };
         surface.configure(&self.device, &config);
 
-        // Prepare source pipeline (falling back to default shader if saved video file disappeared).
+        let hwnd_raw = match spec.raw_window_handle {
+            RawWindowHandle::Win32(h) => h.hwnd.get(),
+            _ => 0,
+        };
+
+        // Prepare source pipeline (falling back to default shader if saved video/web file disappeared).
         let source = match &spec.source {
             WallpaperSource::Shader { id } if find_builtin_shader(id).is_some() => {
                 self.ensure_shader_pipeline(id, format)?;
@@ -490,6 +545,32 @@ impl WgpuShaderBackend {
                     }
                 }
             }
+            WallpaperSource::Web { url, muted } => match normalize_web_wallpaper_url(url) {
+                Ok(norm) => {
+                    self.webview.attach(
+                        spec.monitor_id.clone(),
+                        hwnd_raw,
+                        config.width,
+                        config.height,
+                        norm,
+                        *muted,
+                        self.paused,
+                    );
+                    spec.source.clone()
+                }
+                Err(err) => {
+                    warn!(
+                        monitor = %spec.monitor_id,
+                        url = %url,
+                        error = %err,
+                        "saved web wallpaper unavailable; falling back to default shader"
+                    );
+                    self.ensure_shader_pipeline(DEFAULT_SHADER_ID, format)?;
+                    WallpaperSource::Shader {
+                        id: DEFAULT_SHADER_ID.to_string(),
+                    }
+                }
+            },
             _ => {
                 self.ensure_shader_pipeline(DEFAULT_SHADER_ID, format)?;
                 WallpaperSource::Shader {
@@ -505,6 +586,11 @@ impl WgpuShaderBackend {
             cursor: [0.5, 0.5],
             audio_level: 0.0,
             monitor_index: idx as f32,
+            bass: 0.0,
+            mid: 0.0,
+            treble: 0.0,
+            _pad: 0.0,
+            bands: [[0.0; 4]; 4],
         };
         let shader_uniform_buffer =
             self.device
@@ -556,6 +642,7 @@ impl WgpuShaderBackend {
 
         self.surfaces.push(MonitorSurface {
             monitor_id: spec.monitor_id,
+            hwnd_raw,
             monitor_index: idx as f32,
             surface,
             config,
@@ -715,7 +802,7 @@ impl WgpuShaderBackend {
             .iter()
             .filter_map(|s| match &s.source {
                 WallpaperSource::Video { path, .. } => Some(path.clone()),
-                WallpaperSource::Shader { .. } => None,
+                WallpaperSource::Shader { .. } | WallpaperSource::Web { .. } => None,
             })
             .collect();
 
@@ -728,13 +815,20 @@ impl WgpuShaderBackend {
         let queue = &self.queue;
         let bgl = &self.video_texture_bgl;
         let sampler = &self.video_sampler;
+        let sample_palette = self.last_palette_sample.elapsed() >= Duration::from_millis(1500);
+        let mut sampled_accent: Option<[u8; 3]> = None;
 
         for (path, stream) in &mut self.videos {
             match stream.player.poll_frame() {
                 Ok(Some((info, pixels))) => {
                     if stream.width != info.width || stream.height != info.height {
-                        let (tex, bg) =
-                            create_video_texture_resources(device, bgl, sampler, info.width, info.height);
+                        let (tex, bg) = create_video_texture_resources(
+                            device,
+                            bgl,
+                            sampler,
+                            info.width,
+                            info.height,
+                        );
                         stream.texture = tex;
                         stream.texture_bind_group = bg;
                         stream.width = info.width;
@@ -760,6 +854,10 @@ impl WgpuShaderBackend {
                             depth_or_array_layers: 1,
                         },
                     );
+                    if sample_palette && sampled_accent.is_none() {
+                        sampled_accent =
+                            Some(extract_dominant_accent_bgra(pixels, info.width, info.height));
+                    }
                     stream.has_frame = true;
                     decoded += 1;
                 }
@@ -770,16 +868,27 @@ impl WgpuShaderBackend {
             }
         }
 
+        if let Some(rgb) = sampled_accent {
+            self.latest_video_accent = Some(rgb);
+            self.last_palette_sample = Instant::now();
+        }
+
         decoded
     }
 }
 
 impl RenderBackend for WgpuShaderBackend {
     fn backend_name(&self) -> &'static str {
-        if self.videos.is_empty() {
-            "wgpu-shader"
-        } else {
+        let has_web = self
+            .surfaces
+            .iter()
+            .any(|s| matches!(s.source, WallpaperSource::Web { .. }));
+        if has_web && self.videos.is_empty() {
+            "webview2"
+        } else if has_web || !self.videos.is_empty() {
             "wgpu-composite"
+        } else {
+            "wgpu-shader"
         }
     }
 
@@ -788,6 +897,7 @@ impl RenderBackend for WgpuShaderBackend {
         for stream in self.videos.values_mut() {
             stream.player.pause();
         }
+        self.webview.set_paused(true);
     }
 
     fn resume(&mut self) {
@@ -795,6 +905,7 @@ impl RenderBackend for WgpuShaderBackend {
         for stream in self.videos.values_mut() {
             stream.player.resume();
         }
+        self.webview.set_paused(false);
     }
 
     fn is_paused(&self) -> bool {
@@ -810,6 +921,9 @@ impl RenderBackend for WgpuShaderBackend {
                 ms.config.width = width;
                 ms.config.height = height;
                 ms.surface.configure(&self.device, &ms.config);
+                if matches!(ms.source, WallpaperSource::Web { .. }) {
+                    self.webview.resize(monitor_id, width, height);
+                }
                 debug!(monitor = %monitor_id, width, height, "reconfigured surface after resize");
             }
         }
@@ -824,6 +938,7 @@ impl RenderBackend for WgpuShaderBackend {
 
     fn set_muted(&mut self, muted: bool) {
         self.global_muted = muted;
+        self.webview.set_muted(muted);
         for surface in &self.surfaces {
             if let WallpaperSource::Video {
                 path,
@@ -853,8 +968,16 @@ impl RenderBackend for WgpuShaderBackend {
 
         let video_frames_decoded = self.poll_video_streams();
         let mut presented = 0usize;
+        let reactive = self.reactive_input;
+        let packed_bands = reactive.pack_bands();
 
         for ms in &mut self.surfaces {
+            // Monitors showing Edge WebView2 render natively via DirectComposition inside the HWND.
+            if matches!(ms.source, WallpaperSource::Web { .. }) {
+                presented += 1;
+                continue;
+            }
+
             let frame = match ms.surface.get_current_texture() {
                 Ok(frame) => frame,
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -889,9 +1012,14 @@ impl RenderBackend for WgpuShaderBackend {
                         resolution: [ms.config.width as f32, ms.config.height as f32],
                         time: elapsed_secs,
                         delta_time: delta_secs,
-                        cursor: [0.5, 0.5],
-                        audio_level: 0.0,
+                        cursor: reactive.cursor_norm,
+                        audio_level: reactive.audio_level,
                         monitor_index: ms.monitor_index,
+                        bass: reactive.bass,
+                        mid: reactive.mid,
+                        treble: reactive.treble,
+                        _pad: 0.0,
+                        bands: packed_bands,
                     };
                     self.queue
                         .write_buffer(&ms.shader_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -959,6 +1087,7 @@ impl RenderBackend for WgpuShaderBackend {
                         pass.draw(0..3, 0..1);
                     }
                 }
+                WallpaperSource::Web { .. } => {}
             }
 
             self.queue.submit(std::iter::once(encoder.finish()));

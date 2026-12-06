@@ -170,6 +170,12 @@ pub enum WallpaperSource {
         #[serde(default = "default_true")]
         muted: bool,
     },
+    Web {
+        /// Local HTML file path or HTTPS URL rendered via Edge WebView2.
+        url: String,
+        #[serde(default = "default_true")]
+        muted: bool,
+    },
 }
 
 fn default_true() -> bool {
@@ -187,6 +193,14 @@ impl WallpaperSource {
                     .unwrap_or(path);
                 let audio = if *muted { "muted" } else { "audio" };
                 format!("video:{file_name} ({fit}, {audio})")
+            }
+            Self::Web { url, muted } => {
+                let short = std::path::Path::new(url)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(url);
+                let audio = if *muted { "muted" } else { "audio" };
+                format!("web:{short} ({audio})")
             }
         }
     }
@@ -268,6 +282,80 @@ pub struct WatcherStatus {
     pub policy: WatcherPolicy,
 }
 
+/// Configurable WASAPI loopback and auto-mute settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioPolicy {
+    #[serde(default = "default_true")]
+    pub loopback_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_mute_on_external_audio: bool,
+    #[serde(default = "default_audible_threshold")]
+    pub audible_peak_threshold: f32,
+}
+
+fn default_audible_threshold() -> f32 {
+    0.015
+}
+
+impl Default for AudioPolicy {
+    fn default() -> Self {
+        Self {
+            loopback_enabled: true,
+            auto_mute_on_external_audio: true,
+            audible_peak_threshold: default_audible_threshold(),
+        }
+    }
+}
+
+/// Live telemetry from the WASAPI audio loopback & session auto-mute subsystem.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AudioStatus {
+    pub loopback_active: bool,
+    pub level: f32,
+    pub bass: f32,
+    pub mid: f32,
+    pub treble: f32,
+    pub external_audio_detected: bool,
+    pub external_audio_app: Option<String>,
+    pub auto_muted: bool,
+    pub policy: AudioPolicy,
+}
+
+/// Configurable WCAG auto-theming & Windows DWM accent sync policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ThemePolicy {
+    /// Explicit opt-in for writing extracted WCAG accents to `HKCU\Software\Microsoft\Windows\DWM`.
+    /// Original registry values are backed up and restored on disable or daemon shutdown.
+    #[serde(default)]
+    pub auto_theme_dwm: bool,
+}
+
+/// Extracted dominant wallpaper accent color with WCAG 2.1 contrast metrics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaletteInfo {
+    pub accent_rgb: [u8; 3],
+    pub accent_hex: String,
+    pub contrast_on_dark: f32,
+    pub contrast_on_light: f32,
+    pub wcag_aa_dark: bool,
+    pub wcag_aa_light: bool,
+    pub synced_to_dwm: bool,
+}
+
+impl Default for PaletteInfo {
+    fn default() -> Self {
+        Self {
+            accent_rgb: [28, 214, 173],
+            accent_hex: "#1CD6AD".into(),
+            contrast_on_dark: 10.4,
+            contrast_on_light: 1.9,
+            wcag_aa_dark: true,
+            wcag_aa_light: false,
+            synced_to_dwm: false,
+        }
+    }
+}
+
 /// Metadata describing an available built-in shader or wallpaper preset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShaderInfo {
@@ -301,6 +389,9 @@ pub struct DaemonStatus {
     pub paused: bool,
     pub pause_reasons: BTreeSet<PauseReason>,
     pub watcher: WatcherStatus,
+    pub audio: AudioStatus,
+    pub palette: PaletteInfo,
+    pub theme_policy: ThemePolicy,
     pub monitors: Vec<MonitorInfo>,
     pub assignments: Vec<WallpaperAssignment>,
 }

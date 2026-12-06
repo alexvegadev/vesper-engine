@@ -4,6 +4,8 @@ members = [
     "crates/vesper-protocol",
     "crates/vesper-host",
     "crates/vesper-watcher",
+    "crates/vesper-audio",
+    "crates/vesper-theme",
     "crates/vesper-render",
     "crates/vesper-daemon",
     "crates/vesper-cli",
@@ -28,6 +30,7 @@ iced = { version = "0.13", default-features = false, features = ["wgpu", "tiny-s
 pollster = "0.4"
 raw-window-handle = "0.6"
 rfd = "0.15"
+rustfft = "6.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
@@ -36,6 +39,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tray-icon = "0.21"
+webview2-com = "0.38"
 wgpu = "24.0"
 windows = "0.61"
 windows-core = "0.61"
@@ -44,4 +48,6 @@ windows-version = "0.1"
 vesper-protocol = { path = "crates/vesper-protocol" }
 vesper-host = { path = "crates/vesper-host" }
 vesper-watcher = { path = "crates/vesper-watcher" }
+vesper-audio = { path = "crates/vesper-audio" }
+vesper-theme = { path = "crates/vesper-theme" }
 vesper-render = { path = "crates/vesper-render" }

@@ -78,6 +78,17 @@ enum Command {
         #[arg(long)]
         unmuted: bool,
     },
+    /// Apply an interactive HTML/CSS/JS/WebGL wallpaper via Edge WebView2.
+    ApplyWeb {
+        /// Local `.html` file path or `https://` URL.
+        url: String,
+        /// Target monitor: `all`, `primary`, or a device name like `\\.\DISPLAY1`.
+        #[arg(long, default_value = "all")]
+        monitor: String,
+        /// Allow web audio playback (muted by default).
+        #[arg(long)]
+        unmuted: bool,
+    },
     /// Cycle to the next built-in shader.
     Next {
         /// Target monitor: `all`, `primary`, or a device name like `\\.\DISPLAY1`.
@@ -110,6 +121,20 @@ enum Command {
         /// Battery behavior: `pause`, `ignore`, or `throttle:<fps>` (e.g. `throttle:30`).
         #[arg(long)]
         battery: Option<String>,
+    },
+    /// Configure WASAPI audio loopback FFT capture and external audio auto-mute.
+    Audio {
+        /// Enable or disable WASAPI loopback capture for audio-reactive shaders.
+        #[arg(long)]
+        loopback: Option<bool>,
+        /// Enable or disable automatic muting when another app plays audible audio.
+        #[arg(long)]
+        auto_mute: Option<bool>,
+    },
+    /// Enable or disable opt-in Windows DWM accent color sync (WCAG AA checked; restores on disable/exit).
+    AutoTheme {
+        /// `true` to enable DWM accent sync, `false` to disable and restore original accent.
+        enabled: bool,
     },
     /// Cleanly stop the running `vesper-daemon` and restore the native wallpaper.
     Shutdown,
@@ -280,6 +305,15 @@ async fn main() -> Result<()> {
             fit: fit.into(),
             muted: !unmuted,
         },
+        Command::ApplyWeb {
+            url,
+            monitor,
+            unmuted,
+        } => Request::ApplyWeb {
+            url,
+            target: parse_target_monitor(&monitor),
+            muted: !unmuted,
+        },
         Command::Next { monitor } => Request::Next {
             target: parse_target_monitor(&monitor),
         },
@@ -306,6 +340,14 @@ async fn main() -> Result<()> {
             pause_on_session_lock: session_lock,
             battery_policy: battery.as_deref().map(parse_battery_policy).transpose()?,
         },
+        Command::Audio {
+            loopback,
+            auto_mute,
+        } => Request::SetAudioPolicy {
+            loopback_enabled: loopback,
+            auto_mute_on_external_audio: auto_mute,
+        },
+        Command::AutoTheme { enabled } => Request::SetAutoTheme { enabled },
         Command::Shutdown => Request::Shutdown,
         Command::Probe { .. } => unreachable!(),
     };
@@ -355,9 +397,29 @@ async fn main() -> Result<()> {
                 s.measured_fps, s.watcher.effective_fps, s.target_fps, s.frame_count
             );
             println!(
-                "  Audio      : {}% ({})",
+                "  Audio      : {}% ({}) | loopback={} lvl={:.2} (B:{:.2} M:{:.2} T:{:.2}) | auto_mute={}{}",
                 (s.volume * 100.0).round() as u32,
-                if s.muted { "muted" } else { "unmuted" }
+                if s.muted { "muted" } else { "unmuted" },
+                s.audio.loopback_active,
+                s.audio.level,
+                s.audio.bass,
+                s.audio.mid,
+                s.audio.treble,
+                s.audio.auto_muted,
+                s.audio
+                    .external_audio_app
+                    .as_deref()
+                    .map(|a| format!(" ({a})"))
+                    .unwrap_or_default()
+            );
+            println!(
+                "  Theme      : accent={} (dark {:.1}:1 {} | light {:.1}:1 {}) dwm_sync={}",
+                s.palette.accent_hex,
+                s.palette.contrast_on_dark,
+                if s.palette.wcag_aa_dark { "AA" } else { "fail" },
+                s.palette.contrast_on_light,
+                if s.palette.wcag_aa_light { "AA" } else { "fail" },
+                s.palette.synced_to_dwm
             );
             println!(
                 "  Watcher    : power={power_str} saver={} lock={} display_off={} fullscreen={fs_str}",

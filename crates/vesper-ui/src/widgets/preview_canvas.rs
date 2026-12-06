@@ -9,7 +9,9 @@ pub enum PreviewArtwork {
     Aurora,
     SilkWaves,
     Dusk,
+    Spectrum,
     Video { accent_rgb: [u8; 3] },
+    Web { accent_rgb: [u8; 3] },
 }
 
 impl PreviewArtwork {
@@ -19,9 +21,11 @@ impl PreviewArtwork {
                 "vesper-aurora" => Self::Aurora,
                 "vesper-waves" => Self::SilkWaves,
                 "vesper-dusk" => Self::Dusk,
+                "vesper-spectrum" => Self::Spectrum,
                 _ => Self::Aurora,
             },
             WallpaperSource::Video { .. } => Self::Video { accent_rgb },
+            WallpaperSource::Web { .. } => Self::Web { accent_rgb },
         }
     }
 }
@@ -63,7 +67,9 @@ impl<Message> canvas::Program<Message> for PreviewBanner<'_> {
                 PreviewArtwork::Aurora => draw_aurora(frame, size),
                 PreviewArtwork::SilkWaves => draw_silk_waves(frame, size),
                 PreviewArtwork::Dusk => draw_dusk(frame, size),
+                PreviewArtwork::Spectrum => draw_spectrum(frame, size),
                 PreviewArtwork::Video { accent_rgb } => draw_video_card(frame, size, *accent_rgb),
+                PreviewArtwork::Web { accent_rgb } => draw_web_card(frame, size, *accent_rgb),
             }
 
             // Subtle bottom gradient scrim so card text/badges remain legible.
@@ -249,4 +255,88 @@ fn draw_video_card(frame: &mut Frame, size: Size, rgb: [u8; 3]) {
         b.close();
     });
     frame.fill(&tri, Color::WHITE);
+}
+
+fn draw_spectrum(frame: &mut Frame, size: Size) {
+    let bg = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, size.height))
+        .add_stop(0.0, Color::from_rgb(0.028, 0.032, 0.072))
+        .add_stop(1.0, Color::from_rgb(0.075, 0.048, 0.145));
+    frame.fill_rectangle(Point::ORIGIN, size, bg);
+
+    let ring = Path::circle(
+        Point::new(size.width * 0.5, size.height * 0.52),
+        size.height * 0.34,
+    );
+    frame.stroke(
+        &ring,
+        Stroke::default()
+            .with_width(2.0)
+            .with_color(Color::from_rgba(0.16, 0.88, 0.72, 0.35)),
+    );
+
+    const LEVELS: [f32; 16] = [
+        0.42, 0.68, 0.85, 0.74, 0.58, 0.78, 0.92, 0.65, 0.52, 0.72, 0.60, 0.44, 0.55, 0.38, 0.30,
+        0.24,
+    ];
+    let margin = size.width * 0.12;
+    let span = size.width - margin * 2.0;
+    let cell = span / 16.0;
+    let bar_w = (cell * 0.62).max(2.0);
+    let baseline = size.height * 0.76;
+
+    for (i, &lvl) in LEVELS.iter().enumerate() {
+        let frac = i as f32 / 15.0;
+        let color = Color::from_rgb(
+            0.12 * (1.0 - frac) + 0.68 * frac,
+            0.90 * (1.0 - frac) + 0.34 * frac,
+            0.72 * (1.0 - frac) + 0.98 * frac,
+        );
+        let h = lvl * size.height * 0.50;
+        let x = margin + i as f32 * cell + (cell - bar_w) * 0.5;
+        frame.fill_rectangle(Point::new(x, baseline - h), Size::new(bar_w, h), color);
+        frame.fill_rectangle(
+            Point::new(x, baseline + 2.0),
+            Size::new(bar_w, h * 0.25),
+            Color { a: 0.24, ..color },
+        );
+    }
+}
+
+fn draw_web_card(frame: &mut Frame, size: Size, rgb: [u8; 3]) {
+    let accent = Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
+    let bg = gradient::Linear::new(Point::ORIGIN, Point::new(size.width, size.height))
+        .add_stop(0.0, Color::from_rgb(0.035, 0.055, 0.11))
+        .add_stop(1.0, Color::from_rgb(0.06, 0.09, 0.18));
+    frame.fill_rectangle(Point::ORIGIN, size, bg);
+
+    // Subtle geometric web grid lines
+    let grid_color = Color { a: 0.14, ..accent };
+    let mut x = 18.0;
+    while x < size.width {
+        let line = Path::line(Point::new(x, 0.0), Point::new(x, size.height));
+        frame.stroke(&line, Stroke::default().with_width(1.0).with_color(grid_color));
+        x += 24.0;
+    }
+    let mut y = 18.0;
+    while y < size.height {
+        let line = Path::line(Point::new(0.0, y), Point::new(size.width, y));
+        frame.stroke(&line, Stroke::default().with_width(1.0).with_color(grid_color));
+        y += 24.0;
+    }
+
+    // Glowing WebGL cube/diamond emblem in center
+    let c = Point::new(size.width * 0.5, size.height * 0.48);
+    let r = (size.height * 0.24).clamp(14.0, 26.0);
+    let diamond = Path::new(|b| {
+        b.move_to(Point::new(c.x, c.y - r));
+        b.line_to(Point::new(c.x + r, c.y));
+        b.line_to(Point::new(c.x, c.y + r));
+        b.line_to(Point::new(c.x - r, c.y));
+        b.close();
+    });
+    frame.fill(&diamond, Color { a: 0.24, ..accent });
+    frame.stroke(
+        &diamond,
+        Stroke::default().with_width(1.8).with_color(accent),
+    );
 }

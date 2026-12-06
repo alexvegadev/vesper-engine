@@ -10,17 +10,23 @@ use clap::Parser;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use vesper_audio::{
+    AudioLoopbackEngine, AutoMuteTracker, ExternalAudioState, detect_external_audible_session,
+};
 use vesper_host::{DesktopHost, HostEvent, WindowedConfig, current_os_version_string};
 use vesper_protocol::{
-    DEFAULT_PIPE_NAME, HostMode, Request, Response, ResponseEnvelope, VideoFit, WallpaperSource,
-    pipe_path,
+    AudioStatus, DEFAULT_PIPE_NAME, HostMode, Request, Response, ResponseEnvelope, VideoFit,
+    WallpaperSource, pipe_path,
 };
 use vesper_render::{
-    RenderBackend, SurfaceAttachSpec, WgpuShaderBackend, builtin_shaders, find_builtin_shader,
+    ReactiveFrameInput, RenderBackend, SurfaceAttachSpec, WgpuShaderBackend, builtin_shaders,
+    find_builtin_shader, normalize_web_wallpaper_url,
 };
+use vesper_theme::{DwmThemeSync, build_palette_info};
 use vesper_watcher::Win32Watcher;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, POINT};
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::core::HSTRING;
 
 use crate::ipc_server::{IpcCommand, start_ipc_server};
@@ -45,13 +51,17 @@ struct CliArgs {
     #[arg(long, default_value_t = 720)]
     height: u32,
 
-    /// Override initial shader preset (e.g. vesper-aurora, vesper-waves, vesper-dusk).
+    /// Override initial shader preset (e.g. vesper-aurora, vesper-waves, vesper-dusk, vesper-spectrum).
     #[arg(long)]
     shader: Option<String>,
 
     /// Start immediately with a local video wallpaper file (MP4, WebM, MKV, MOV).
     #[arg(long)]
     video: Option<String>,
+
+    /// Start immediately with an interactive HTML/WebGL wallpaper via Edge WebView2.
+    #[arg(long)]
+    web: Option<String>,
 
     /// Override target frame rate (1–240 FPS).
     #[arg(long)]
@@ -68,6 +78,10 @@ struct CliArgs {
     /// Disable automatic fullscreen/battery/lock pausing (useful for automated tests).
     #[arg(long)]
     no_watcher: bool,
+
+    /// Disable WASAPI audio loopback capture (useful for automated tests).
+    #[arg(long)]
+    no_audio: bool,
 }
 
 /// RAII guard for the per-pipe Windows named mutex preventing duplicate daemon instances.
@@ -126,6 +140,36 @@ fn build_surface_specs(host: &DesktopHost, state: &DaemonState) -> Result<Vec<Su
     Ok(specs)
 }
 
+fn normalized_desktop_cursor(monitors: &[vesper_protocol::MonitorInfo]) -> [f32; 2] {
+    if monitors.is_empty() {
+        return [0.5, 0.5];
+    }
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return [0.5, 0.5];
+    }
+
+    let min_x = monitors.iter().map(|m| m.bounds.x).min().unwrap_or(0);
+    let min_y = monitors.iter().map(|m| m.bounds.y).min().unwrap_or(0);
+    let max_x = monitors
+        .iter()
+        .map(|m| m.bounds.x + m.bounds.width as i32)
+        .max()
+        .unwrap_or(1920);
+    let max_y = monitors
+        .iter()
+        .map(|m| m.bounds.y + m.bounds.height as i32)
+        .max()
+        .unwrap_or(1080);
+
+    let span_x = (max_x - min_x).max(1) as f32;
+    let span_y = (max_y - min_y).max(1) as f32;
+    [
+        ((pt.x - min_x) as f32 / span_x).clamp(0.0, 1.0),
+        ((pt.y - min_y) as f32 / span_y).clamp(0.0, 1.0),
+    ]
+}
+
 fn install_ctrlc_handler(stop_flag: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("vesper-ctrlc-watcher".into())
@@ -156,6 +200,21 @@ fn sync_renderer_pause(state: &DaemonState, renderer: &mut WgpuShaderBackend) {
     }
 }
 
+fn sync_effective_mute(
+    state: &DaemonState,
+    auto_mute: &AutoMuteTracker,
+    renderer: &mut WgpuShaderBackend,
+) {
+    let effective_muted = state.muted || auto_mute.is_auto_muted();
+    renderer.set_muted(effective_muted);
+}
+
+fn update_active_palette(state: &mut DaemonState, dwm: &mut DwmThemeSync, raw_rgb: [u8; 3]) {
+    let provisional = build_palette_info(raw_rgb, false);
+    let synced = dwm.apply_accent(provisional.accent_rgb);
+    state.palette = build_palette_info(raw_rgb, synced);
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -181,6 +240,10 @@ fn main() -> Result<()> {
         config.watcher_policy.pause_on_session_lock = false;
         config.watcher_policy.battery_policy = vesper_protocol::BatteryPolicy::Ignore;
     }
+    if args.no_audio {
+        config.audio_policy.loopback_enabled = false;
+        config.audio_policy.auto_mute_on_external_audio = false;
+    }
     if let Some(shader) = &args.shader {
         if find_builtin_shader(shader).is_none() {
             anyhow::bail!(
@@ -202,6 +265,15 @@ fn main() -> Result<()> {
         config.default_source = WallpaperSource::Video {
             path: video_path.clone(),
             fit: VideoFit::Cover,
+            muted: config.muted,
+        };
+        config.monitor_sources.clear();
+    }
+    if let Some(web_url) = &args.web {
+        let normalized = normalize_web_wallpaper_url(web_url)
+            .with_context(|| format!("invalid web wallpaper '{web_url}'"))?;
+        config.default_source = WallpaperSource::Web {
+            url: normalized,
             muted: config.muted,
         };
         config.monitor_sources.clear();
@@ -230,8 +302,11 @@ fn main() -> Result<()> {
         host
     };
 
-    // 2. Initialize authoritative DaemonState and Win32Watcher.
+    // 2. Initialize authoritative DaemonState, Win32Watcher, WASAPI Audio, and DWM Theme Sync.
     let watcher_policy = config.watcher_policy.clone();
+    let audio_loopback_init = config.audio_policy.loopback_enabled;
+    let dwm_init = config.theme_policy.auto_theme_dwm;
+
     let mut state = DaemonState::new(
         os_version,
         host.mode(),
@@ -243,8 +318,18 @@ fn main() -> Result<()> {
         !args.no_config,
     );
     let mut watcher = Win32Watcher::new(watcher_policy, state.target_fps);
+    let audio_loopback = AudioLoopbackEngine::start(audio_loopback_init);
+    let mut auto_mute = AutoMuteTracker::new(Duration::from_millis(1500));
+    let mut last_external_audio = ExternalAudioState::default();
+    let mut dwm_sync = DwmThemeSync::new(dwm_init);
+    let own_pid = std::process::id();
 
-    // 3. Initialize shared multi-monitor wgpu + Media Foundation renderer.
+    // Extract initial palette from the primary shader/source.
+    if let Some(rgb) = state.primary_shader_accent() {
+        update_active_palette(&mut state, &mut dwm_sync, rgb);
+    }
+
+    // 3. Initialize shared multi-monitor wgpu + Media Foundation + WebView2 renderer.
     let specs = build_surface_specs(&host, &state)?;
     let mut renderer = if specs.is_empty() {
         WgpuShaderBackend::new_headless().context("failed to initialize headless wgpu backend")?
@@ -254,9 +339,8 @@ fn main() -> Result<()> {
             .context("failed to initialize wgpu composite backend")?
     };
     renderer.set_volume(state.volume);
-    renderer.set_muted(state.muted);
+    sync_effective_mute(&state, &auto_mute, &mut renderer);
 
-    // Apply initial watcher evaluation immediately.
     let initial_decision = watcher.evaluate_now(state.target_fps);
     state.apply_watcher_decision(&initial_decision);
     sync_renderer_pause(&state, &mut renderer);
@@ -280,14 +364,16 @@ fn main() -> Result<()> {
         target_fps = state.target_fps,
         gpu = %state.gpu_adapter,
         backend = %state.gpu_backend,
+        accent = %state.palette.accent_hex,
         "vesper-daemon ready"
     );
 
-    // 5. Main Win32 message + Watcher + frame-paced render loop.
+    // 5. Main Win32 message + Watcher + Audio + Theme + frame-paced render loop.
     let start_time = Instant::now();
     let mut last_frame_time = Instant::now();
     let mut fps_window_start = Instant::now();
     let mut fps_window_frames: u64 = 0;
+    let mut last_audio_session_poll = Instant::now() - Duration::from_secs(1);
 
     while !stop_flag.load(Ordering::Relaxed) {
         let frame_start = Instant::now();
@@ -345,15 +431,39 @@ fn main() -> Result<()> {
             }
         }
 
-        // 5b. Periodic Win32 Watcher poll (fullscreen + battery saver, ~300 ms).
+        // 5b. Periodic Win32 Watcher poll (~300 ms).
         if let Some(decision) = watcher.poll_if_due(state.target_fps) {
             if state.apply_watcher_decision(&decision).is_some() {
                 sync_renderer_pause(&state, &mut renderer);
             }
         }
 
+        // 5c. Periodic external audio session poll (~350 ms) for automatic muting.
+        if last_audio_session_poll.elapsed() >= Duration::from_millis(350) {
+            last_audio_session_poll = Instant::now();
+            if state.config.audio_policy.auto_mute_on_external_audio {
+                last_external_audio = detect_external_audible_session(
+                    own_pid,
+                    state.config.audio_policy.audible_peak_threshold,
+                );
+            } else {
+                last_external_audio = ExternalAudioState::default();
+            }
+            if let Some(now_auto_muted) = auto_mute.update(
+                state.config.audio_policy.auto_mute_on_external_audio,
+                &last_external_audio,
+                Instant::now(),
+            ) {
+                info!(
+                    auto_muted = now_auto_muted,
+                    external_app = ?auto_mute.last_app(),
+                    "audio auto-mute state changed"
+                );
+                sync_effective_mute(&state, &auto_mute, &mut renderer);
+            }
+        }
+
         if need_rebuild {
-            // IMPORTANT: Drop wgpu swapchain surfaces BEFORE destroying old HWNDs!
             renderer.clear_surfaces();
             match host.rebuild_surfaces() {
                 Ok(()) => {
@@ -366,6 +476,7 @@ fn main() -> Result<()> {
                                 error!(error = %err, "failed to rebuild wgpu surfaces after desktop change");
                             }
                             sync_renderer_pause(&state, &mut renderer);
+                            sync_effective_mute(&state, &auto_mute, &mut renderer);
                         }
                         Err(err) => error!(error = %err, "failed to gather surface handles"),
                     }
@@ -379,9 +490,18 @@ fn main() -> Result<()> {
             }
         }
 
-        // 5c. Process all pending IPC requests from CLI/UI clients.
+        // 5d. Process all pending IPC requests from CLI/UI clients.
         while let Ok(cmd) = cmd_rx.try_recv() {
-            let should_quit = handle_ipc_command(cmd, &mut state, &mut watcher, &mut renderer);
+            let should_quit = handle_ipc_command(
+                cmd,
+                &mut state,
+                &mut watcher,
+                &audio_loopback,
+                &mut auto_mute,
+                &last_external_audio,
+                &mut dwm_sync,
+                &mut renderer,
+            );
             if should_quit {
                 stop_flag.store(true, Ordering::SeqCst);
                 break;
@@ -392,7 +512,7 @@ fn main() -> Result<()> {
             break;
         }
 
-        // 5d. Render one frame if active, or sleep cleanly when paused (zero GPU submissions / decoding).
+        // 5e. Render one frame if active, or sleep cleanly when paused (zero GPU submissions / decoding).
         if state.is_paused() || state.host_mode == HostMode::FallbackStatic {
             state.measured_fps = 0.0;
             std::thread::sleep(Duration::from_millis(50));
@@ -401,6 +521,18 @@ fn main() -> Result<()> {
             fps_window_frames = 0;
             continue;
         }
+
+        // Feed live WASAPI FFT spectrum + cursor parallax into the shader backend.
+        let spec = audio_loopback.snapshot();
+        let cursor_norm = normalized_desktop_cursor(&state.monitors);
+        renderer.set_reactive_input(ReactiveFrameInput {
+            cursor_norm,
+            audio_level: spec.level,
+            bass: spec.bass,
+            mid: spec.mid,
+            treble: spec.treble,
+            bands: spec.bands,
+        });
 
         let now = Instant::now();
         let elapsed_secs = now.duration_since(start_time).as_secs_f32();
@@ -412,6 +544,9 @@ fn main() -> Result<()> {
                 if metrics.surfaces_presented > 0 {
                     state.frame_count += 1;
                     fps_window_frames += 1;
+                }
+                if let Some(video_rgb) = renderer.take_video_accent() {
+                    update_active_palette(&mut state, &mut dwm_sync, video_rgb);
                 }
             }
             Err(err) => {
@@ -426,7 +561,6 @@ fn main() -> Result<()> {
             fps_window_start = Instant::now();
         }
 
-        // Pace loop to effective FPS (respecting battery throttling).
         let paced_fps = state.effective_fps.max(1);
         let frame_budget = Duration::from_secs_f64(1.0 / paced_fps as f64);
         let spent = frame_start.elapsed();
@@ -436,10 +570,13 @@ fn main() -> Result<()> {
     }
 
     // 6. Clean, ordered teardown:
-    //    (a) stop IPC server, (b) drop wgpu swapchains & video decoders BEFORE destroying Win32 HWNDs,
-    //    (c) drop DesktopHost (which refreshes the native Windows static wallpaper).
+    //    (a) stop IPC server, (b) restore original Windows DWM accent if synced,
+    //    (c) stop WASAPI loopback, (d) drop wgpu swapchains, video decoders & WebView2 BEFORE HWNDs,
+    //    (e) drop DesktopHost (which refreshes the native Windows static wallpaper).
     info!("shutting down vesper-daemon cleanly");
     let _ = shutdown_tx.send(true);
+    dwm_sync.restore_original();
+    drop(audio_loopback);
     renderer.clear_surfaces();
     drop(renderer);
     drop(host);
@@ -448,18 +585,42 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_ipc_command(
     cmd: IpcCommand,
     state: &mut DaemonState,
     watcher: &mut Win32Watcher,
+    audio_loopback: &AudioLoopbackEngine,
+    auto_mute: &mut AutoMuteTracker,
+    last_external_audio: &ExternalAudioState,
+    dwm_sync: &mut DwmThemeSync,
     renderer: &mut WgpuShaderBackend,
 ) -> bool {
     let mut should_shutdown = false;
 
     let response = match cmd.request {
-        Request::Status => ResponseEnvelope::ok(Response::Status(
-            state.snapshot(renderer.backend_name(), watcher.status()),
-        )),
+        Request::Status => {
+            let spec = audio_loopback.snapshot();
+            let audio_status = AudioStatus {
+                loopback_active: audio_loopback.is_active(),
+                level: spec.level,
+                bass: spec.bass,
+                mid: spec.mid,
+                treble: spec.treble,
+                external_audio_detected: last_external_audio.audible,
+                external_audio_app: auto_mute
+                    .last_app()
+                    .map(ToString::to_string)
+                    .or_else(|| last_external_audio.app_name.clone()),
+                auto_muted: auto_mute.is_auto_muted(),
+                policy: state.config.audio_policy.clone(),
+            };
+            ResponseEnvelope::ok(Response::Status(state.snapshot(
+                renderer.backend_name(),
+                watcher.status(),
+                audio_status,
+            )))
+        }
         Request::ListMonitors => ResponseEnvelope::ok(Response::Monitors {
             monitors: state.monitors.clone(),
         }),
@@ -467,11 +628,17 @@ fn handle_ipc_command(
             shaders: builtin_shaders().into_iter().map(|s| s.to_info()).collect(),
         }),
         Request::ApplyShader { shader_id, target } => match state.apply_shader(&target, &shader_id) {
-            Ok(updates) => apply_renderer_updates(
-                renderer,
-                &updates,
-                format!("applied shader '{shader_id}' to {} monitor(s)", updates.len()),
-            ),
+            Ok(updates) => {
+                let resp = apply_renderer_updates(
+                    renderer,
+                    &updates,
+                    format!("applied shader '{shader_id}' to {} monitor(s)", updates.len()),
+                );
+                if let Some(rgb) = state.primary_shader_accent() {
+                    update_active_palette(state, dwm_sync, rgb);
+                }
+                resp
+            }
             Err(msg) => ResponseEnvelope::error("invalid_argument", msg),
         },
         Request::ApplyVideo {
@@ -491,6 +658,20 @@ fn handle_ipc_command(
             ),
             Err(msg) => ResponseEnvelope::error("invalid_argument", msg),
         },
+        Request::ApplyWeb { url, target, muted } => match state.apply_web(&target, &url, muted) {
+            Ok(updates) => {
+                let resp = apply_renderer_updates(
+                    renderer,
+                    &updates,
+                    format!("applied web wallpaper '{}' to {} monitor(s)", url, updates.len()),
+                );
+                if let Some(rgb) = state.primary_shader_accent() {
+                    update_active_palette(state, dwm_sync, rgb);
+                }
+                resp
+            }
+            Err(msg) => ResponseEnvelope::error("invalid_argument", msg),
+        },
         Request::Next { target } => match state.next_shader(&target) {
             Ok(updates) => {
                 let summary = updates
@@ -498,7 +679,15 @@ fn handle_ipc_command(
                     .map(|(m, s)| format!("{m}={}", s.label()))
                     .collect::<Vec<_>>()
                     .join(", ");
-                apply_renderer_updates(renderer, &updates, format!("switched wallpaper: {summary}"))
+                let resp = apply_renderer_updates(
+                    renderer,
+                    &updates,
+                    format!("switched wallpaper: {summary}"),
+                );
+                if let Some(rgb) = state.primary_shader_accent() {
+                    update_active_palette(state, dwm_sync, rgb);
+                }
+                resp
             }
             Err(msg) => ResponseEnvelope::error("invalid_argument", msg),
         },
@@ -550,7 +739,7 @@ fn handle_ipc_command(
         }
         Request::SetMuted { muted } => {
             state.set_muted(muted);
-            renderer.set_muted(muted);
+            sync_effective_mute(state, auto_mute, renderer);
             ResponseEnvelope::ok(Response::Ack {
                 message: if muted {
                     "audio muted".into()
@@ -582,6 +771,44 @@ fn handle_ipc_command(
                     updated.pause_on_session_lock,
                     updated.battery_policy
                 ),
+            })
+        }
+        Request::SetAudioPolicy {
+            loopback_enabled,
+            auto_mute_on_external_audio,
+        } => {
+            let updated = state.update_audio_policy(loopback_enabled, auto_mute_on_external_audio);
+            audio_loopback.set_enabled(updated.loopback_enabled);
+            if !updated.auto_mute_on_external_audio {
+                auto_mute.update(false, &ExternalAudioState::default(), Instant::now());
+                sync_effective_mute(state, auto_mute, renderer);
+            }
+            ResponseEnvelope::ok(Response::Ack {
+                message: format!(
+                    "updated audio policy (loopback={}, auto_mute={})",
+                    updated.loopback_enabled, updated.auto_mute_on_external_audio
+                ),
+            })
+        }
+        Request::SetAutoTheme { enabled } => {
+            state.set_auto_theme_dwm(enabled);
+            dwm_sync.set_enabled(enabled);
+            let rgb = state.palette.accent_rgb;
+            let synced = if enabled {
+                dwm_sync.apply_accent(rgb)
+            } else {
+                false
+            };
+            state.palette.synced_to_dwm = synced;
+            ResponseEnvelope::ok(Response::Ack {
+                message: if enabled {
+                    format!(
+                        "Windows DWM accent sync enabled ({})",
+                        state.palette.accent_hex
+                    )
+                } else {
+                    "Windows DWM accent sync disabled and original accent restored".into()
+                },
             })
         }
         Request::Shutdown => {

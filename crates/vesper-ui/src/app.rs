@@ -20,7 +20,7 @@ use vesper_protocol::{
 
 use crate::UiArgs;
 use crate::ipc_client::{send_request, spawn_daemon_process};
-use crate::library::{LibraryFilter, LibraryItem, LocalLibrary, VIDEO_EXTENSIONS};
+use crate::library::{LibraryFilter, LibraryItem, LocalLibrary, VIDEO_EXTENSIONS, WEB_EXTENSIONS};
 use crate::monitor_cursor::active_cursor_monitor;
 use crate::screens;
 use crate::style::{self, AppThemeChoice};
@@ -73,6 +73,8 @@ pub enum Message {
     VideoFilesPicked(Vec<PathBuf>),
     PickVideoFolder,
     VideoFolderPicked(Option<PathBuf>),
+    PickWebFile,
+    WebFilePicked(Option<PathBuf>),
     TogglePause,
     NextWallpaper,
     StartDaemon,
@@ -87,6 +89,9 @@ pub enum Message {
     TogglePauseOnQunsBusy(bool),
     TogglePauseOnSessionLock(bool),
     SetBatteryPolicy(BatteryPolicy),
+    ToggleAudioLoopback(bool),
+    ToggleAudioAutoMute(bool),
+    ToggleAutoThemeDwm(bool),
     ThemeChanged(AppThemeChoice),
     // Quick Switcher HUD messages
     HudQueryChanged(String),
@@ -353,6 +358,11 @@ impl VesperApp {
                 fit: self.video_fit,
                 muted: *muted,
             },
+            WallpaperSource::Web { url, muted } => Request::ApplyWeb {
+                url: url.clone(),
+                target,
+                muted: *muted,
+            },
         };
         self.send_command_task(req)
     }
@@ -605,6 +615,27 @@ impl VesperApp {
                 }
                 Task::none()
             }
+            Message::PickWebFile => Task::perform(
+                async {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Add Interactive HTML / WebGL Wallpaper")
+                        .add_filter("HTML Wallpapers", WEB_EXTENSIONS)
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                },
+                Message::WebFilePicked,
+            ),
+            Message::WebFilePicked(file) => {
+                if let Some(path) = file {
+                    if let Some(item) = self.library.add_web_file(&path) {
+                        self.sync_preview_caches();
+                        self.last_message = format!("Added web wallpaper '{}'", item.title);
+                        return self.save_library_task();
+                    }
+                }
+                Task::none()
+            }
             Message::TogglePause => {
                 let is_paused = self.status.as_ref().is_some_and(|s| s.paused);
                 let req = if is_paused {
@@ -693,6 +724,21 @@ impl VesperApp {
                     pause_on_session_lock: None,
                     battery_policy: Some(policy),
                 })
+            }
+            Message::ToggleAudioLoopback(enabled) => {
+                self.send_command_task(Request::SetAudioPolicy {
+                    loopback_enabled: Some(enabled),
+                    auto_mute_on_external_audio: None,
+                })
+            }
+            Message::ToggleAudioAutoMute(enabled) => {
+                self.send_command_task(Request::SetAudioPolicy {
+                    loopback_enabled: None,
+                    auto_mute_on_external_audio: Some(enabled),
+                })
+            }
+            Message::ToggleAutoThemeDwm(enabled) => {
+                self.send_command_task(Request::SetAutoTheme { enabled })
             }
             Message::ThemeChanged(choice) => {
                 self.theme_choice = choice;

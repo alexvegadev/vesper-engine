@@ -25,6 +25,7 @@ use vesper_protocol::{
 };
 
 use crate::UiArgs;
+use crate::app_icon::generate_vesper_icon_rgba;
 use crate::ipc_client::{send_request, spawn_daemon_process};
 use crate::library::{LibraryFilter, LibraryItem, LocalLibrary, VIDEO_EXTENSIONS, WEB_EXTENSIONS};
 use crate::monitor_cursor::active_cursor_monitor;
@@ -134,6 +135,7 @@ pub fn hud_input_id() -> text_input::Id {
 pub struct VesperApp {
     pipe_name: String,
     shell_bridge: Option<ShellEventBridge>,
+    app_icon_handle: iced_image::Handle,
     windows: BTreeMap<window::Id, WindowKind>,
     library: LocalLibrary,
     card_preview_caches: HashMap<String, canvas::Cache>,
@@ -181,9 +183,11 @@ pub struct VesperApp {
 impl VesperApp {
     pub fn new(args: UiArgs, shell_bridge: Option<ShellEventBridge>) -> (Self, Task<Message>) {
         let library = LocalLibrary::load();
+        let app_icon_handle = iced_image::Handle::from_rgba(64, 64, generate_vesper_icon_rgba(64));
         let mut app = Self {
             pipe_name: args.pipe,
             shell_bridge,
+            app_icon_handle,
             windows: BTreeMap::new(),
             library,
             card_preview_caches: HashMap::new(),
@@ -370,6 +374,11 @@ impl VesperApp {
             .find_map(|(id, kind)| (*kind == WindowKind::QuickSwitcherHud).then_some(*id))
     }
 
+    fn vesper_window_icon() -> Option<window::Icon> {
+        const SIZE: u32 = 64;
+        window::icon::from_rgba(generate_vesper_icon_rgba(SIZE), SIZE, SIZE).ok()
+    }
+
     fn open_main_window_task(&mut self) -> Task<Message> {
         if let Some(id) = self.main_window_id() {
             return window::gain_focus(id);
@@ -383,6 +392,7 @@ impl VesperApp {
             transparent: true,
             resizable: true,
             exit_on_close_request: false,
+            icon: Self::vesper_window_icon(),
             ..Default::default()
         });
         self.main_maximized = false;
@@ -421,6 +431,7 @@ impl VesperApp {
             resizable: false,
             level: window::Level::AlwaysOnTop,
             exit_on_close_request: false,
+            icon: Self::vesper_window_icon(),
             ..Default::default()
         });
         self.windows.insert(id, WindowKind::QuickSwitcherHud);
@@ -1224,12 +1235,9 @@ impl VesperApp {
         // Draggable brand + live status telemetry zone
         let drag_zone = mouse_area(
             row![
-                container(text("V").size(11).font(style::font_bold()).color(Color::WHITE))
+                iced_image(self.app_icon_handle.clone())
                     .width(Length::Fixed(22.0))
-                    .height(Length::Fixed(22.0))
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
-                    .style(style::brand_badge),
+                    .height(Length::Fixed(22.0)),
                 text("VESPER").size(13).font(style::font_bold()),
                 Space::with_width(8),
                 container(

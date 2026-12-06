@@ -1,4 +1,5 @@
 mod app;
+mod app_icon;
 mod ipc_client;
 mod library;
 mod monitor_cursor;

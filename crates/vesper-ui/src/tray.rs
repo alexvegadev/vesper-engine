@@ -231,41 +231,7 @@ fn spawn_hotkey_listener(tx: mpsc::UnboundedSender<ShellAction>, switcher_id: u3
 /// Generate a crisp 32×32 RGBA twilight-aurora emblem for the Windows notification area.
 fn generate_vesper_tray_icon() -> Result<Icon, tray_icon::BadIcon> {
     const SIZE: u32 = 32;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let center = (SIZE as f32 - 1.0) * 0.5;
-    let outer_r = 14.5_f32;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * SIZE + x) * 4) as usize;
-
-            if dist <= outer_r {
-                let edge_aa = (outer_r - dist).clamp(0.0, 1.0);
-                let t = (x as f32 + y as f32) / ((SIZE * 2) as f32);
-
-                let mut r = 24.0 + t * 54.0;
-                let mut g = 22.0 + (1.0 - t) * 45.0;
-                let mut b = 68.0 + t * 110.0;
-
-                let v_dist = ((dx.abs() * 1.15 - (dy + 4.5)).abs()).min(99.0);
-                if dy > -7.0 && dy < 9.0 && v_dist < 2.6 {
-                    let glow = 1.0 - (v_dist / 2.6);
-                    r = r * (1.0 - glow) + 38.0 * glow;
-                    g = g * (1.0 - glow) + 235.0 * glow;
-                    b = b * (1.0 - glow) + 195.0 * glow;
-                }
-
-                rgba[idx] = r.clamp(0.0, 255.0) as u8;
-                rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
-                rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
-                rgba[idx + 3] = (edge_aa * 255.0) as u8;
-            }
-        }
-    }
-
+    let rgba = crate::app_icon::generate_vesper_icon_rgba(SIZE);
     Icon::from_rgba(rgba, SIZE, SIZE)
 }
 

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::CatalogError;
 
 /// Default GitHub repository (`owner/repo`) queried for official releases.
-pub const DEFAULT_GITHUB_REPO: &str = "vesper-engine/vesper-engine";
+pub const DEFAULT_GITHUB_REPO: &str = "alexvegadev/vesper-engine";
 
 /// Maximum update installer payload size (200 MiB).
 pub const MAX_UPDATE_BYTES: u64 = 200 * 1024 * 1024;
@@ -256,7 +256,7 @@ mod tests {
     fn evaluates_semver_update_and_prefers_msi_installer() {
         let release = GitHubRelease {
             tag_name: "v0.2.0".into(),
-            html_url: "https://github.com/vesper-engine/vesper-engine/releases/tag/v0.2.0".into(),
+            html_url: "https://github.com/alexvegadev/vesper-engine/releases/tag/v0.2.0".into(),
             body: "Release notes".into(),
             assets: vec![
                 GitHubAsset {

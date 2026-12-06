@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a crash, rendering glitch, or unexpected behavior in Vesper Engine
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start vesper-daemon
+        2. Apply wallpaper ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Vesper Engine version
+      placeholder: "e.g. v0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Windows & GPU environment
+      placeholder: "e.g. Windows 11 24H2 (Build 26100), RTX 4070, dual 1440p monitors"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics output (optional)
+      description: Output from `vesper-cli status --json` or `vesper-cli probe`.
+      render: text

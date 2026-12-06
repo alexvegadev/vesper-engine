@@ -18,6 +18,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 authors = ["Vesper Engine Contributors"]
+repository = "https://github.com/alexvegadev/vesper-engine"
+homepage = "https://github.com/alexvegadev/vesper-engine"
+description = "A lightweight, native Rust live wallpaper engine for Windows 10 & Windows 11."
 
 [workspace.dependencies]
 anyhow = "1.0"

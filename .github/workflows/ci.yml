@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - "release/**"
+      - "hotfix/**"
+  pull_request:
+    branches:
+      - main
+      - develop
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gitflow-guard:
+    name: Gitflow Branch Policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR branch flow
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          echo "Checking Gitflow policy: ${HEAD_REF} -> ${BASE_REF}"
+
+          if [ "${BASE_REF}" = "main" ]; then
+            case "${HEAD_REF}" in
+              release/*|hotfix/*)
+                echo "Allowed merge into main from ${HEAD_REF}."
+                ;;
+              *)
+                echo "::error::Gitflow policy: Pull requests into 'main' must come from 'release/*' or 'hotfix/*' branches (got '${HEAD_REF}'). Merge feature/bugfix work into 'develop' first."
+                exit 1
+                ;;
+            esac
+          elif [ "${BASE_REF}" = "develop" ]; then
+            if [ "${HEAD_REPO}" != "${BASE_REPO}" ]; then
+              echo "Fork PR targeting develop — allowing branch '${HEAD_REF}'."
+              exit 0
+            fi
+            case "${HEAD_REF}" in
+              feature/*|bugfix/*|release/*|hotfix/*|chore/*|docs/*|ci/*|refactor/*|dependabot/*|main)
+                echo "Allowed merge into develop from ${HEAD_REF}."
+                ;;
+              *)
+                echo "::error::Gitflow policy: Branches targeting 'develop' should use a Gitflow prefix such as 'feature/*', 'bugfix/*', 'release/*', 'hotfix/*', 'chore/*', 'docs/*', or 'ci/*' (got '${HEAD_REF}')."
+                exit 1
+                ;;
+            esac
+          fi
+
+  build-and-test:
+    name: Build & Test (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Verify release build
+        if: >-
+          github.ref == 'refs/heads/main' ||
+          startsWith(github.ref, 'refs/heads/release/') ||
+          startsWith(github.ref, 'refs/heads/hotfix/') ||
+          (github.event_name == 'pull_request' && github.base_ref == 'main')
+        shell: pwsh
+        run: cargo build --workspace --release --locked

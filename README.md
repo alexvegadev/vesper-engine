@@ -4,11 +4,13 @@
 
 **A lightweight, native Rust live wallpaper engine for Windows 10 & Windows 11.**
 
+[![CI](https://github.com/alexvegadev/vesper-engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alexvegadev/vesper-engine/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/alexvegadev/vesper-engine?include_prereleases&label=Release)](https://github.com/alexvegadev/vesper-engine/releases)
 [![Language](https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6?logo=windows)](https://www.microsoft.com/windows)
 [![Renderer](https://img.shields.io/badge/GPU-wgpu%20%7C%20DirectX%2012%20%7C%20D3D11VA-6E56CF)](https://wgpu.rs/)
 [![UI](https://img.shields.io/badge/UI-iced%20(GPU%20Frameless)-38BDF8)](https://iced.rs/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](#license)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
 
 *GPU-accelerated shaders, hardware-decoded videos, interactive WebView2 scenes, WASAPI audio reactivity, and automatic fullscreen/battery pausing — engineered as a split daemon + frameless native UI.*
 
@@ -94,7 +96,7 @@ flowchart LR
 ### Build from Source
 
 ```powershell
-git clone https://github.com/vesper-engine/vesper-engine.git
+git clone https://github.com/alexvegadev/vesper-engine.git
 cd vesper-engine
 
 # Run the full test suite (39 tests across all crates)
@@ -204,7 +206,7 @@ Supported `kind` values: `"shader"`, `"video"`, `"web"`, and `"image"`. Pack any
 
 ---
 
-## Packaging & Installers
+## Packaging, Releases & Contributing
 
 Generate a portable Windows x64 archive, optional NSIS (`.exe`) and WiX v4 (`.msi`) installers (when `makensis` / `wix` are on `PATH`), and `dist/SHA256SUMS.txt`:
 
@@ -212,10 +214,10 @@ Generate a portable Windows x64 archive, optional NSIS (`.exe`) and WiX v4 (`.ms
 powershell -ExecutionPolicy Bypass -File installer\package-release.ps1 -Version 0.1.0
 ```
 
-Installer definitions live in [`installer/vesper-engine.nsi`](installer/vesper-engine.nsi) and [`installer/vesper-engine.wxs`](installer/vesper-engine.wxs).
+Installer definitions live in [`installer/vesper-engine.nsi`](installer/vesper-engine.nsi) and [`installer/vesper-engine.wxs`](installer/vesper-engine.wxs). Official releases are built and published automatically via GitHub Actions when a SemVer tag (`vX.Y.Z`) is pushed — see [`CONTRIBUTING.md`](CONTRIBUTING.md) for the Gitflow branching model and release checklist.
 
 ---
 
 ## License
 
-Licensed under the [MIT License](Cargo.toml).
+Licensed under the [MIT License](LICENSE).

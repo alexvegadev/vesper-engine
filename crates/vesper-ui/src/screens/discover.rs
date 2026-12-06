@@ -363,10 +363,8 @@ fn view_catalog_card<'a>(
             .spacing(8)
             .align_x(Alignment::Center),
         )
-        .width(Length::Fill)
-        .height(Length::Fixed(PREVIEW_H))
         .center_x(Length::Fill)
-        .center_y(Length::Fill)
+        .center_y(Length::Fixed(PREVIEW_H))
         .style(style::media_placeholder(accent))
         .into()
     };

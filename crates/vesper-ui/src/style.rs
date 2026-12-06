@@ -8,25 +8,32 @@ use iced::widget::{
 };
 use iced::{Background, Border, Color, Radians, Shadow, Theme, Vector};
 
-/// Modern typography weight helpers so headings, titles, and metadata have clear visual hierarchy.
+/// Primary native Windows UI font.
+///
+/// Pinned explicitly to `"Segoe UI"` so `cosmic-text`/`fontdb` never falls back to
+/// unrelated system symbol fonts (such as `Marlett`, which has OpenType weight 500).
+pub const UI_FONT: Font = Font::with_name("Segoe UI");
+
+/// Modern typography weight helpers using weights that Windows `Segoe UI` actually ships
+/// (`Normal` 400, `Semibold` 600, `Bold` 700; `Segoe UI` has no `Medium` 500 face).
 pub fn font_bold() -> Font {
     Font {
         weight: font::Weight::Bold,
-        ..Font::DEFAULT
+        ..UI_FONT
     }
 }
 
 pub fn font_semibold() -> Font {
     Font {
         weight: font::Weight::Semibold,
-        ..Font::DEFAULT
+        ..UI_FONT
     }
 }
 
 pub fn font_medium() -> Font {
     Font {
-        weight: font::Weight::Medium,
-        ..Font::DEFAULT
+        weight: font::Weight::Normal,
+        ..UI_FONT
     }
 }
 

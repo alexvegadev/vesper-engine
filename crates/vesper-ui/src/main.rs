@@ -70,6 +70,7 @@ fn main() -> anyhow::Result<()> {
     let shell_bridge = tray_guard.as_ref().map(|g| g.bridge.clone());
 
     daemon(VesperApp::title, VesperApp::update, VesperApp::view)
+        .default_font(crate::style::UI_FONT)
         .subscription(VesperApp::subscription)
         .theme(VesperApp::theme)
         .style(VesperApp::style)

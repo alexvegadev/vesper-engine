@@ -401,9 +401,13 @@ pub struct DaemonStatus {
     pub muted: bool,
     pub paused: bool,
     pub pause_reasons: BTreeSet<PauseReason>,
+    #[serde(default)]
     pub watcher: WatcherStatus,
+    #[serde(default)]
     pub audio: AudioStatus,
+    #[serde(default)]
     pub palette: PaletteInfo,
+    #[serde(default)]
     pub theme_policy: ThemePolicy,
     pub monitors: Vec<MonitorInfo>,
     pub assignments: Vec<WallpaperAssignment>,

@@ -608,11 +608,15 @@ impl VesperApp {
             Message::StatusReceived(result) => {
                 match result {
                     Ok(Response::Status(status)) => {
+                        let was_online = self.daemon_online;
                         let assignments_changed = self
                             .status
                             .as_ref()
                             .is_none_or(|prev| prev.assignments != status.assignments);
                         self.daemon_online = true;
+                        if !was_online {
+                            self.last_message = "Connected to vesper-daemon".into();
+                        }
                         if !self.fps_dragging {
                             self.fps_slider = status.target_fps;
                         }
@@ -780,13 +784,30 @@ impl VesperApp {
             Message::NextWallpaper => self.send_command_task(Request::Next {
                 target: self.selected_target.clone(),
             }),
-            Message::StartDaemon => {
-                match spawn_daemon_process(&self.pipe_name) {
-                    Ok(()) => self.last_message = "Starting vesper-daemon...".into(),
-                    Err(err) => self.last_message = err,
+            Message::StartDaemon => match spawn_daemon_process(&self.pipe_name) {
+                Ok(()) => {
+                    self.last_message = "Starting vesper-daemon...".into();
+                    let pipe = self.pipe_name.clone();
+                    Task::perform(
+                        async move {
+                            let mut last_res = Err("daemon offline".to_string());
+                            for delay_ms in [350u64, 450, 600, 800, 1000] {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                last_res = send_request(pipe.clone(), Request::Status).await;
+                                if last_res.is_ok() {
+                                    break;
+                                }
+                            }
+                            last_res
+                        },
+                        Message::StatusReceived,
+                    )
                 }
-                self.fetch_status_task()
-            }
+                Err(err) => {
+                    self.last_message = err;
+                    self.fetch_status_task()
+                }
+            },
             Message::StopDaemon => self.send_command_task(Request::Shutdown),
             Message::FpsSliding(fps) => {
                 self.fps_slider = fps;

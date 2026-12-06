@@ -16,8 +16,9 @@ use iced::{
 use tokio::sync::Semaphore;
 use tracing::info;
 use vesper_catalog::{
-    CatalogClient, CatalogEntry, DEFAULT_GITHUB_REPO, InstalledPackage, UpdateClient,
-    default_packages_dir,
+    CatalogClient, CatalogEntry, DEFAULT_GITHUB_REPO, InstallMode, InstalledPackage,
+    UpdateApplyOutcome, UpdateCheckResult, UpdateClient, apply_verified_update,
+    default_packages_dir, default_update_staging_dir, detect_install_mode,
 };
 use vesper_protocol::{
     BatteryPolicy, DaemonStatus, MonitorId, PauseReason, Request, Response, TargetMonitor,
@@ -116,7 +117,10 @@ pub enum Message {
     CatalogDownloadAndApply(CatalogEntry),
     CatalogDownloaded(Result<(InstalledPackage, [u8; 3]), String>),
     CheckForUpdates,
-    UpdateCheckFinished(Result<String, String>),
+    StartupUpdateCheckFinished(Result<UpdateCheckResult, String>),
+    UpdateCheckFinished(Result<UpdateCheckResult, String>),
+    InstallUpdate,
+    UpdateInstallFinished(Result<UpdateApplyOutcome, String>),
     // Quick Switcher HUD messages
     HudQueryChanged(String),
     HudSelectIndex(usize),
@@ -177,7 +181,11 @@ pub struct VesperApp {
     catalog_loading: bool,
     catalog_downloading_id: Option<String>,
     catalog_error: Option<String>,
+    install_mode: InstallMode,
     update_status: String,
+    available_update: Option<UpdateCheckResult>,
+    update_checking: bool,
+    update_installing: bool,
 }
 
 impl VesperApp {
@@ -223,11 +231,30 @@ impl VesperApp {
             catalog_loading: false,
             catalog_downloading_id: None,
             catalog_error: None,
+            install_mode: detect_install_mode(),
             update_status: "Up to date check ready".into(),
+            available_update: None,
+            update_checking: false,
+            update_installing: false,
         };
         app.sync_preview_caches();
 
-        let mut tasks = vec![app.fetch_status_task(), app.load_missing_local_thumbs_task()];
+        let startup_update_task = Task::perform(
+            async move {
+                let client = UpdateClient::new().map_err(|e| e.to_string())?;
+                client
+                    .check_latest(env!("CARGO_PKG_VERSION"), DEFAULT_GITHUB_REPO)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::StartupUpdateCheckFinished,
+        );
+
+        let mut tasks = vec![
+            app.fetch_status_task(),
+            app.load_missing_local_thumbs_task(),
+            startup_update_task,
+        ];
         if args.hud {
             tasks.push(app.open_hud_task());
         } else if !args.tray {
@@ -1030,32 +1057,125 @@ impl VesperApp {
                 }
             }
             Message::CheckForUpdates => {
+                if self.update_checking || self.update_installing {
+                    return Task::none();
+                }
+                self.update_checking = true;
                 self.update_status = "Checking GitHub Releases...".into();
                 Task::perform(
                     async move {
                         let client = UpdateClient::new().map_err(|e| e.to_string())?;
-                        let res = client
+                        client
                             .check_latest(env!("CARGO_PKG_VERSION"), DEFAULT_GITHUB_REPO)
                             .await
-                            .map_err(|e| e.to_string())?;
-                        if res.update_available {
-                            Ok(format!(
-                                "Update available: v{} ({})",
-                                res.latest_version, res.release_url
-                            ))
-                        } else {
-                            Ok(format!("Up to date (latest v{})", res.latest_version))
-                        }
+                            .map_err(|e| e.to_string())
                     },
                     Message::UpdateCheckFinished,
                 )
             }
-            Message::UpdateCheckFinished(res) => {
-                self.update_status = match res {
-                    Ok(msg) => msg,
-                    Err(err) => format!("Update check unavailable ({err})"),
-                };
+            Message::StartupUpdateCheckFinished(res) => {
+                if let Ok(check) = res {
+                    self.install_mode = check.install_mode;
+                    if check.update_available {
+                        self.update_status = format!(
+                            "Update available: v{} ({})",
+                            check.latest_version, check.install_mode
+                        );
+                        self.available_update = Some(check);
+                    } else {
+                        self.update_status = format!("Up to date (v{})", check.latest_version);
+                    }
+                }
                 Task::none()
+            }
+            Message::UpdateCheckFinished(res) => {
+                self.update_checking = false;
+                match res {
+                    Ok(check) => {
+                        self.install_mode = check.install_mode;
+                        if check.update_available {
+                            self.update_status = format!(
+                                "Update available: v{} ({})",
+                                check.latest_version, check.install_mode
+                            );
+                            self.available_update = Some(check);
+                        } else {
+                            self.update_status =
+                                format!("Up to date (latest v{})", check.latest_version);
+                            self.available_update = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.update_status = format!("Update check unavailable ({err})");
+                    }
+                }
+                Task::none()
+            }
+            Message::InstallUpdate => {
+                if self.update_installing {
+                    return Task::none();
+                }
+                let Some(check) = self.available_update.clone() else {
+                    return Task::none();
+                };
+                self.update_installing = true;
+                self.update_status = format!(
+                    "Downloading & verifying v{} ({})...",
+                    check.latest_version, check.install_mode
+                );
+                let pipe = self.pipe_name.clone();
+                Task::perform(
+                    async move {
+                        let client = UpdateClient::new().map_err(|e| e.to_string())?;
+                        let verified = client
+                            .download_and_verify(&check, &default_update_staging_dir())
+                            .await
+                            .map_err(|e| e.to_string())?;
+
+                        // Stop running daemon so files aren't locked during upgrade.
+                        let was_daemon_running =
+                            send_request(pipe.clone(), Request::Shutdown).await.is_ok();
+                        if was_daemon_running {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                        }
+
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            apply_verified_update(&verified)
+                        })
+                        .await
+                        .map_err(|e| format!("updater worker panicked: {e}"))?
+                        .map_err(|e| e.to_string())?;
+
+                        if matches!(outcome, UpdateApplyOutcome::PortableReplaced { .. })
+                            && was_daemon_running
+                        {
+                            let _ = spawn_daemon_process(&pipe);
+                        }
+
+                        Ok(outcome)
+                    },
+                    Message::UpdateInstallFinished,
+                )
+            }
+            Message::UpdateInstallFinished(res) => {
+                self.update_installing = false;
+                match res {
+                    Ok(UpdateApplyOutcome::InstallerLaunched { version, mode, .. }) => {
+                        self.update_status =
+                            format!("Launched {mode} installer for v{version}; exiting...");
+                        iced::exit()
+                    }
+                    Ok(UpdateApplyOutcome::PortableReplaced { version, .. }) => {
+                        self.update_status = format!("Updated to v{version}; restarting...");
+                        crate::request_restart_after_exit();
+                        iced::exit()
+                    }
+                    Err(err) => {
+                        self.update_status = format!("Update failed: {err}");
+                        self.last_message = format!("Update failed: {err}");
+                        Task::none()
+                    }
+                }
             }
             Message::HudQueryChanged(q) => {
                 self.hud_query = q;
@@ -1196,7 +1316,11 @@ impl VesperApp {
                 self.video_fit,
                 self.fps_slider,
                 self.volume_slider,
+                self.install_mode,
                 &self.update_status,
+                self.available_update.as_ref(),
+                self.update_checking,
+                self.update_installing,
             ),
         };
 
@@ -1253,39 +1377,56 @@ impl VesperApp {
             .map(|s| format!("{} | {}", s.gpu_adapter, s.topology))
             .unwrap_or_else(|| "Windows Desktop Live Engine".into());
 
-        // Draggable brand + live status telemetry zone
-        let drag_zone = mouse_area(
-            row![
-                iced_image(self.app_icon_handle.clone())
-                    .width(Length::Fixed(22.0))
-                    .height(Length::Fixed(22.0)),
-                text("VESPER").size(13).font(style::font_bold()),
-                Space::with_width(8),
-                container(
-                    row![
-                        icon(IconKind::Dot, 8.0, IconColor::Custom(badge_color)),
-                        text(badge_text)
-                            .size(10)
-                            .font(style::font_bold())
-                            .color(badge_color),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
+        let update_pill: Option<Element<'_, Message>> =
+            self.available_update.as_ref().filter(|u| u.update_available).map(|u| {
+                button(
+                    text(format!("Update v{}", u.latest_version))
+                        .size(10)
+                        .font(style::font_bold()),
                 )
                 .padding(Padding::from([4, 10]))
-                .style(style::pill(badge_color)),
-                Space::with_width(6),
-                text(gpu_hint).size(11).style(style::muted_text),
-                Space::with_width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .padding(Padding::from([0, 16]))
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .on_press(Message::DragWindow)
-        .on_right_press(Message::ShowSystemMenu);
+                .style(style::primary_button)
+                .on_press(Message::SelectTab(NavTab::Settings))
+                .into()
+            });
+
+        let mut header_row = row![
+            iced_image(self.app_icon_handle.clone())
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0)),
+            text("VESPER").size(13).font(style::font_bold()),
+            Space::with_width(8),
+            container(
+                row![
+                    icon(IconKind::Dot, 8.0, IconColor::Custom(badge_color)),
+                    text(badge_text)
+                        .size(10)
+                        .font(style::font_bold())
+                        .color(badge_color),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+            )
+            .padding(Padding::from([4, 10]))
+            .style(style::pill(badge_color)),
+            Space::with_width(6),
+            text(gpu_hint).size(11).style(style::muted_text),
+            Space::with_width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([0, 16]))
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        if let Some(pill) = update_pill {
+            header_row = header_row.push(pill);
+        }
+
+        // Draggable brand + live status telemetry zone
+        let drag_zone = mouse_area(header_row)
+            .on_press(Message::DragWindow)
+            .on_right_press(Message::ShowSystemMenu);
 
         let playback_controls: Element<'_, Message> = if self.daemon_online {
             let paused = self.status.as_ref().is_some_and(|s| s.paused);

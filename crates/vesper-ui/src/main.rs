@@ -12,6 +12,8 @@ mod tray;
 mod widgets;
 mod win32_chrome;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use clap::Parser;
 use iced::daemon;
 use tracing_subscriber::EnvFilter;
@@ -19,6 +21,14 @@ use vesper_protocol::DEFAULT_PIPE_NAME;
 
 use crate::app::VesperApp;
 use crate::tray::TrayAndHotkeyGuard;
+
+static RESTART_AFTER_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// Mark `vesper-ui` to relaunch into the newly replaced executable immediately after
+/// `iced::daemon` exits and the system tray/global hotkey guard is cleanly dropped.
+pub fn request_restart_after_exit() {
+    RESTART_AFTER_EXIT.store(true, Ordering::SeqCst);
+}
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -79,5 +89,8 @@ fn main() -> anyhow::Result<()> {
         .run_with(move || VesperApp::new(args, shell_bridge))?;
 
     drop(tray_guard);
+    if RESTART_AFTER_EXIT.load(Ordering::SeqCst) {
+        vesper_catalog::restart_current_process()?;
+    }
     Ok(())
 }

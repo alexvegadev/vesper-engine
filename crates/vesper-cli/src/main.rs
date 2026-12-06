@@ -6,8 +6,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 use vesper_catalog::{
-    CatalogClient, DEFAULT_GITHUB_REPO, UpdateClient, default_packages_dir, load_package_dir,
-    pack_vesper_archive, scan_packages_dir, unpack_vesper_archive,
+    CatalogClient, DEFAULT_GITHUB_REPO, UpdateApplyOutcome, UpdateClient, apply_verified_update,
+    default_packages_dir, default_update_staging_dir, load_package_dir, pack_vesper_archive,
+    scan_packages_dir, unpack_vesper_archive,
 };
 use vesper_host::{enable_per_monitor_v2_dpi, enumerate_monitors, probe_desktop_topology};
 use vesper_protocol::{
@@ -115,11 +116,19 @@ enum Command {
         #[command(subcommand)]
         action: PackageSubcommand,
     },
-    /// Check GitHub Releases for Vesper Engine updates.
+    /// Check GitHub Releases for Vesper Engine updates, and optionally download & install.
     Update {
         /// GitHub repository in `owner/repo` format.
         #[arg(long, default_value = DEFAULT_GITHUB_REPO)]
         repo: String,
+
+        /// Download, verify SHA-256, and apply the latest release automatically.
+        #[arg(long)]
+        install: bool,
+
+        /// Reinstall even when already on the latest version (requires `--install`).
+        #[arg(long)]
+        force: bool,
     },
     /// Cycle to the next built-in shader.
     Next {
@@ -408,28 +417,13 @@ async fn main() -> Result<()> {
     if let Command::Catalog { action } = cli.command {
         return run_catalog_command(&cli.pipe, action).await;
     }
-    if let Command::Update { repo } = cli.command {
-        let client = UpdateClient::new()?;
-        let res = client.check_latest(env!("CARGO_PKG_VERSION"), &repo).await?;
-        if cli.json {
-            println!("{}", serde_json::to_string_pretty(&res)?);
-        } else {
-            println!("Current version : v{}", res.current_version);
-            println!("Latest release  : v{}", res.latest_version);
-            println!(
-                "Status          : {}",
-                if res.update_available {
-                    "UPDATE AVAILABLE"
-                } else {
-                    "Up to date"
-                }
-            );
-            println!("Release URL     : {}", res.release_url);
-            if let Some(asset) = &res.asset_name {
-                println!("Installer asset : {asset}");
-            }
-        }
-        return Ok(());
+    if let Command::Update {
+        repo,
+        install,
+        force,
+    } = cli.command
+    {
+        return run_update_command(&cli.pipe, cli.json, &repo, install, force).await;
     }
     if let Command::Package { action } = cli.command {
         return run_package_command(&cli.pipe, cli.json, action).await;
@@ -786,5 +780,139 @@ async fn run_package_command(pipe: &str, json: bool, action: PackageSubcommand) 
             );
         }
     }
+    Ok(())
+}
+
+async fn run_update_command(
+    pipe: &str,
+    json: bool,
+    repo: &str,
+    install: bool,
+    force: bool,
+) -> Result<()> {
+    let client = UpdateClient::new()?;
+    let res = client.check_latest(env!("CARGO_PKG_VERSION"), repo).await?;
+
+    if !install {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        } else {
+            println!("Current version : v{}", res.current_version);
+            println!("Latest release  : v{}", res.latest_version);
+            println!("Install mode    : {}", res.install_mode);
+            println!(
+                "Status          : {}",
+                if res.update_available {
+                    "UPDATE AVAILABLE (run with --install to apply)"
+                } else {
+                    "Up to date"
+                }
+            );
+            println!("Release URL     : {}", res.release_url);
+            if let Some(asset) = &res.asset_name {
+                println!("Selected asset  : {asset}");
+            }
+        }
+        return Ok(());
+    }
+
+    if !res.update_available && !force {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        } else {
+            println!(
+                "Already up to date (v{}). Pass --force to reinstall.",
+                res.current_version
+            );
+        }
+        return Ok(());
+    }
+
+    if !json {
+        println!(
+            "Downloading v{} ({}) from {repo}...",
+            res.latest_version, res.install_mode
+        );
+    }
+
+    let verified = client
+        .download_and_verify(&res, &default_update_staging_dir())
+        .await?;
+
+    if !json {
+        println!(
+            "Verified SHA-256 ({}): {}",
+            if verified.verified_against_checksums {
+                "matched release checksum"
+            } else {
+                "computed locally"
+            },
+            verified.sha256
+        );
+    }
+
+    // Stop running daemon so files aren't locked during MSI/NSIS or portable binary swap.
+    let was_daemon_running = send_request(pipe, Request::Shutdown).await.is_ok();
+    if was_daemon_running {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || apply_verified_update(&verified))
+        .await
+        .context("updater worker panicked")??;
+
+    if matches!(outcome, UpdateApplyOutcome::PortableReplaced { .. }) && was_daemon_running {
+        let _ = spawn_daemon_silent(pipe);
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else {
+        match outcome {
+            UpdateApplyOutcome::InstallerLaunched {
+                version,
+                installer_path,
+                mode,
+            } => {
+                println!(
+                    "Launched {mode} installer for v{version}: {}",
+                    installer_path.display()
+                );
+            }
+            UpdateApplyOutcome::PortableReplaced {
+                version,
+                replaced_binaries,
+            } => {
+                println!(
+                    "Updated portable installation to v{version} ({}).",
+                    replaced_binaries.join(", ")
+                );
+                if was_daemon_running {
+                    println!("Restarted vesper-daemon.");
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn spawn_daemon_silent(pipe_name: &str) -> Result<()> {
+    let daemon_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("vesper-daemon.exe")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from("vesper-daemon.exe"));
+
+    let mut cmd = std::process::Command::new(&daemon_exe);
+    cmd.arg("--pipe").arg(pipe_name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .with_context(|| format!("failed to launch '{}'", daemon_exe.display()))?;
     Ok(())
 }

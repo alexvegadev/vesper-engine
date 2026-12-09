@@ -14,7 +14,11 @@ pub use package::{
     VesperPackageManifest, default_packages_dir, load_package_dir, pack_vesper_archive,
     scan_packages_dir, unpack_vesper_archive, validate_relative_asset_path,
 };
-pub use updater::{DEFAULT_GITHUB_REPO, UpdateCheckResult, UpdateClient, VerifiedUpdate};
+pub use updater::{
+    DEFAULT_GITHUB_REPO, InstallMode, UpdateApplyOutcome, UpdateCheckResult, UpdateClient,
+    VESPER_SUITE_BINARIES, VerifiedUpdate, apply_verified_update, default_update_staging_dir,
+    detect_install_mode, restart_current_process,
+};
 
 #[derive(Debug, Error)]
 pub enum CatalogError {

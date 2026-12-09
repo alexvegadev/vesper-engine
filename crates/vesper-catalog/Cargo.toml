@@ -8,12 +8,19 @@ license.workspace = true
 dirs.workspace = true
 hex.workspace = true
 reqwest.workspace = true
+self-replace.workspace = true
+self_update.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 vesper-protocol.workspace = true
 zip.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = ["Win32_System_Registry"]

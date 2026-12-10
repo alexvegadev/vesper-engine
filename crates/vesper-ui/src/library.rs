@@ -321,9 +321,9 @@ impl LocalLibrary {
                 if q.is_empty() {
                     return true;
                 }
-                item.title.to_ascii_lowercase().contains(&q)
-                    || item.subtitle.to_ascii_lowercase().contains(&q)
-                    || item.id.to_ascii_lowercase().contains(&q)
+                contains_ascii_icase(&item.title, &q)
+                    || contains_ascii_icase(&item.subtitle, &q)
+                    || contains_ascii_icase(&item.id, &q)
             })
             .collect();
 
@@ -333,6 +333,20 @@ impl LocalLibrary {
 
         result
     }
+}
+
+/// Zero-allocation ASCII case-insensitive substring match (expects `needle_lower` already lowercase).
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len())
+        .any(|win| win.iter().zip(nb.iter()).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
 pub fn is_supported_video_path(path: &Path) -> bool {

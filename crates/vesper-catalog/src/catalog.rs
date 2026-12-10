@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tracing::{info, warn};
 use vesper_protocol::VideoFit;
 
@@ -27,6 +27,10 @@ pub const MAX_PREVIEW_BYTES: usize = 12 * 1024 * 1024;
 
 const DENVERCODER1_IMAGES_URL: &str =
     "https://raw.githubusercontent.com/DenverCoder1/minimalistic-wallpaper-collection/main/api/generated/images.json";
+
+/// In-memory TTL for the static DenverCoder1 collection index so paging/filtering doesn't
+/// re-download and re-parse the full GitHub JSON on every navigation.
+const DENVERCODER1_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Supported online wallpaper catalog providers (matching Aura's built-in sources).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -103,6 +107,7 @@ pub struct CatalogEntry {
 #[derive(Clone)]
 pub struct CatalogClient {
     http: reqwest::Client,
+    denvercoder1_cache: Arc<RwLock<Option<(Instant, Vec<DenverCoderItem>)>>>,
 }
 
 impl CatalogClient {
@@ -115,7 +120,10 @@ impl CatalogClient {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
             .build()?;
-        Ok(Self { http })
+        Ok(Self {
+            http,
+            denvercoder1_cache: Arc::new(RwLock::new(None)),
+        })
     }
 
     /// Fetch animated 4K/HD MP4 live wallpapers from MotionBGS (`motionbgs.com`).
@@ -231,13 +239,22 @@ impl CatalogClient {
         Ok(parse_wallhaven_response(resp))
     }
 
-    /// Fetch curated minimalist wallpapers from `DenverCoder1/minimalistic-wallpaper-collection`.
+    /// Fetch curated minimalist wallpapers from `DenverCoder1/minimalistic-wallpaper-collection`
+    /// using a 15-minute in-memory TTL cache to avoid re-fetching the full index on page/search changes.
     pub async fn fetch_denvercoder1(
         &self,
         query: &str,
         page: u32,
         per_page: usize,
     ) -> Result<Vec<CatalogEntry>, CatalogError> {
+        if let Ok(guard) = self.denvercoder1_cache.read() {
+            if let Some((fetched_at, items)) = guard.as_ref() {
+                if fetched_at.elapsed() < DENVERCODER1_CACHE_TTL {
+                    return Ok(parse_denvercoder1_items(items, query, page, per_page));
+                }
+            }
+        }
+
         let items: Vec<DenverCoderItem> = self
             .http
             .get(DENVERCODER1_IMAGES_URL)
@@ -246,7 +263,11 @@ impl CatalogClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(parse_denvercoder1_items(items, query, page, per_page))
+        let entries = parse_denvercoder1_items(&items, query, page, per_page);
+        if let Ok(mut guard) = self.denvercoder1_cache.write() {
+            *guard = Some((Instant::now(), items));
+        }
+        Ok(entries)
     }
 
     /// Query all 5 Aura wallpaper sources in parallel and interleave their results.
@@ -428,35 +449,36 @@ impl CatalogClient {
 
         let pkg_dir = packages_root.join(&pkg_id);
         let assets_dir = pkg_dir.join("assets");
-        fs::create_dir_all(&assets_dir)?;
+        tokio::fs::create_dir_all(&assets_dir).await?;
 
         let asset_filename = format!("wallpaper.{ext}");
         let final_asset = assets_dir.join(&asset_filename);
         let part_asset = assets_dir.join(format!("wallpaper.{ext}.part"));
 
-        let mut file = File::create(&part_asset)?;
+        let file = tokio::fs::File::create(&part_asset).await?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
         let mut hasher = Sha256::new();
         let mut downloaded = 0u64;
 
         while let Some(chunk) = resp.chunk().await? {
             downloaded = downloaded.saturating_add(chunk.len() as u64);
             if downloaded > max_bytes {
-                drop(file);
-                let _ = fs::remove_file(&part_asset);
+                drop(writer);
+                let _ = tokio::fs::remove_file(&part_asset).await;
                 return Err(CatalogError::DownloadRejected(format!(
                     "download exceeded maximum allowed size ({max_bytes} bytes)"
                 )));
             }
             hasher.update(&chunk);
-            file.write_all(&chunk)?;
+            writer.write_all(&chunk).await?;
         }
-        file.flush()?;
-        drop(file);
+        writer.flush().await?;
+        drop(writer);
 
-        if final_asset.exists() {
-            let _ = fs::remove_file(&final_asset);
+        if tokio::fs::try_exists(&final_asset).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_file(&final_asset).await;
         }
-        fs::rename(&part_asset, &final_asset)?;
+        tokio::fs::rename(&part_asset, &final_asset).await?;
 
         // For downloaded video wallpapers, save a local preview thumbnail so Library cards
         // display the real poster frame immediately without re-downloading.
@@ -465,7 +487,7 @@ impl CatalogClient {
             if let Ok(thumb_bytes) = self.fetch_preview_bytes(&entry.preview_url).await {
                 if !thumb_bytes.is_empty() {
                     let preview_path = assets_dir.join("preview.jpg");
-                    if fs::write(&preview_path, &thumb_bytes).is_ok() {
+                    if tokio::fs::write(&preview_path, &thumb_bytes).await.is_ok() {
                         preview_rel = Some("assets/preview.jpg".to_string());
                     }
                 }
@@ -494,10 +516,11 @@ impl CatalogClient {
             sha256: Some(sha256_hex),
         };
 
-        fs::write(
+        tokio::fs::write(
             pkg_dir.join(PROJECT_MANIFEST_FILE),
             serde_json::to_string_pretty(&manifest)?,
-        )?;
+        )
+        .await?;
 
         info!(
             id = %manifest.id,
@@ -915,14 +938,14 @@ fn parse_wallhaven_response(resp: WallhavenResponse) -> Vec<CatalogEntry> {
 // DenverCoder1 Minimalistic Wallpaper Collection parser
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct DenverCoderItem {
     name: String,
     download_url: String,
 }
 
 fn parse_denvercoder1_items(
-    items: Vec<DenverCoderItem>,
+    items: &[DenverCoderItem],
     query: &str,
     page: u32,
     per_page: usize,
@@ -932,7 +955,7 @@ fn parse_denvercoder1_items(
     let skip = (page.saturating_sub(1) as usize) * per_page;
 
     items
-        .into_iter()
+        .iter()
         .filter(|it| {
             let low = it.name.to_ascii_lowercase();
             let supported = low.ends_with(".jpg")
@@ -964,7 +987,7 @@ fn parse_denvercoder1_items(
                 resolution: "Minimalist HD+".into(),
                 kind: PackageKind::Image,
                 download_url: it.download_url.clone(),
-                preview_url: it.download_url,
+                preview_url: it.download_url.clone(),
                 source_url: format!(
                     "https://github.com/DenverCoder1/minimalistic-wallpaper-collection/blob/main/images/{}",
                     it.name
@@ -1121,7 +1144,7 @@ mod tests {
             { "name": "notes.txt", "download_url": "https://example.com/notes.txt" }
         ]"#;
         let items: Vec<DenverCoderItem> = serde_json::from_str(json).unwrap();
-        let entries = parse_denvercoder1_items(items, "city", 1, 20);
+        let entries = parse_denvercoder1_items(&items, "city", 1, 20);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].title, "Digital Love Of City");
         assert_eq!(entries[0].author, "by Aarngiri");

@@ -14,7 +14,7 @@ clap.workspace = true
 dirs.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "io-util", "sync", "signal", "macros"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

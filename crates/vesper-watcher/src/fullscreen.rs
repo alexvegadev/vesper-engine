@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
@@ -87,15 +88,27 @@ pub fn detect_fullscreen(policy: &WatcherPolicy, own_pid: u32) -> FullscreenDete
         return FullscreenDetection::inactive();
     }
 
-    // Skip DWM-cloaked UWP/suspended windows (they are invisible even though IsWindowVisible is true).
-    if is_window_cloaked(fg) {
-        return FullscreenDetection::inactive();
-    }
-
-    // Skip our own daemon process.
+    // Skip our own daemon process before touching DWM or process handles.
     let mut pid: u32 = 0;
     let _ = unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
     if pid == own_pid || pid == 0 {
+        return FullscreenDetection::inactive();
+    }
+
+    // Fast geometry short-circuit: ~95% of desktop windows do not cover the full monitor.
+    // Check bounds BEFORE calling expensive DWM cloak, GetClassNameW, or OpenProcess syscalls.
+    let Some(win_rect) = get_visible_window_rect(fg) else {
+        return FullscreenDetection::inactive();
+    };
+    let Some(mon_info) = get_monitor_info_for_window(fg) else {
+        return FullscreenDetection::inactive();
+    };
+    if !rect_covers_monitor(win_rect, mon_info.rcMonitor) {
+        return FullscreenDetection::inactive();
+    }
+
+    // Skip DWM-cloaked UWP/suspended windows (they are invisible even though IsWindowVisible is true).
+    if is_window_cloaked(fg) {
         return FullscreenDetection::inactive();
     }
 
@@ -104,31 +117,20 @@ pub fn detect_fullscreen(policy: &WatcherPolicy, own_pid: u32) -> FullscreenDete
         return FullscreenDetection::inactive();
     }
 
-    let process_name = query_process_basename(pid);
+    let process_name = query_process_basename_cached(pid);
     if let Some(ref exe) = process_name {
         if is_ignored_process(exe, &policy.ignore_processes) {
             return FullscreenDetection::inactive();
         }
     }
 
-    let Some(win_rect) = get_visible_window_rect(fg) else {
-        return FullscreenDetection::inactive();
-    };
-    let Some(mon_info) = get_monitor_info_for_window(fg) else {
-        return FullscreenDetection::inactive();
-    };
-
-    if rect_covers_monitor(win_rect, mon_info.rcMonitor) {
-        let label = process_name
-            .map(|exe| format!("borderless:{exe}"))
-            .unwrap_or_else(|| format!("borderless:{class_name}"));
-        return FullscreenDetection {
-            active: true,
-            source: Some(label),
-        };
+    let label = process_name
+        .map(|exe| format!("borderless:{exe}"))
+        .unwrap_or_else(|| format!("borderless:{class_name}"));
+    FullscreenDetection {
+        active: true,
+        source: Some(label),
     }
-
-    FullscreenDetection::inactive()
 }
 
 /// Pure helper: check whether a window rectangle covers the full monitor bounds (within 2px tolerance).
@@ -219,6 +221,22 @@ fn get_class_name(hwnd: HWND) -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..len as usize])
+}
+
+thread_local! {
+    static LAST_PID_BASENAME: RefCell<(u32, Option<String>)> = const { RefCell::new((0, None)) };
+}
+
+fn query_process_basename_cached(pid: u32) -> Option<String> {
+    LAST_PID_BASENAME.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if guard.0 == pid {
+            return guard.1.clone();
+        }
+        let name = query_process_basename(pid);
+        *guard = (pid, name.clone());
+        name
+    })
 }
 
 fn query_process_basename(pid: u32) -> Option<String> {

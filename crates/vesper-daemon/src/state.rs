@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, mpsc};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -20,6 +21,8 @@ use vesper_watcher::WatcherDecision;
 pub struct PersistentConfig {
     #[serde(default = "default_fps")]
     pub target_fps: u32,
+    #[serde(default = "default_shader_scale")]
+    pub shader_render_scale: f32,
     #[serde(default = "default_volume")]
     pub volume: f32,
     #[serde(default = "default_true")]
@@ -40,6 +43,10 @@ fn default_fps() -> u32 {
     60
 }
 
+fn default_shader_scale() -> f32 {
+    1.0
+}
+
 fn default_volume() -> f32 {
     0.5
 }
@@ -58,6 +65,7 @@ impl Default for PersistentConfig {
     fn default() -> Self {
         Self {
             target_fps: default_fps(),
+            shader_render_scale: default_shader_scale(),
             volume: default_volume(),
             muted: true,
             default_source: default_source(),
@@ -85,6 +93,7 @@ impl PersistentConfig {
             Ok(raw) => match toml::from_str::<Self>(&raw) {
                 Ok(mut cfg) => {
                     cfg.target_fps = cfg.target_fps.clamp(1, 240);
+                    cfg.shader_render_scale = cfg.shader_render_scale.clamp(0.25, 1.0);
                     cfg.volume = cfg.volume.clamp(0.0, 1.0);
                     if let WallpaperSource::Shader { id } = &cfg.default_source {
                         if find_builtin_shader(id).is_none() {
@@ -106,7 +115,29 @@ impl PersistentConfig {
         }
     }
 
+    /// Offload TOML persistence to a coalescing background writer thread with atomic rename so
+    /// IPC config mutations never stall the daemon's main render loop on disk I/O.
     pub fn save(&self) {
+        static CONFIG_SAVER: OnceLock<mpsc::Sender<PersistentConfig>> = OnceLock::new();
+        let tx = CONFIG_SAVER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<PersistentConfig>();
+            let _ = std::thread::Builder::new()
+                .name("vesper-config-saver".into())
+                .spawn(move || {
+                    while let Ok(mut latest) = rx.recv() {
+                        // Coalesce rapid consecutive saves into a single atomic write.
+                        while let Ok(newer) = rx.try_recv() {
+                            latest = newer;
+                        }
+                        latest.write_to_disk_atomic();
+                    }
+                });
+            tx
+        });
+        let _ = tx.send(self.clone());
+    }
+
+    fn write_to_disk_atomic(&self) {
         let Some(path) = Self::config_path() else {
             return;
         };
@@ -115,8 +146,16 @@ impl PersistentConfig {
         }
         match toml::to_string_pretty(self) {
             Ok(serialized) => {
-                if let Err(err) = fs::write(&path, serialized) {
-                    warn!(path = %path.display(), error = %err, "failed to persist config");
+                let tmp = path.with_extension("toml.tmp");
+                if let Err(err) = fs::write(&tmp, &serialized) {
+                    warn!(path = %tmp.display(), error = %err, "failed to write temp config");
+                    return;
+                }
+                if fs::rename(&tmp, &path).is_err() {
+                    if let Err(err) = fs::write(&path, serialized) {
+                        warn!(path = %path.display(), error = %err, "failed to persist config");
+                    }
+                    let _ = fs::remove_file(&tmp);
                 }
             }
             Err(err) => warn!(error = %err, "failed to serialize config"),
@@ -140,6 +179,8 @@ pub struct DaemonState {
     pub palette: PaletteInfo,
     pub pause_reasons: BTreeSet<PauseReason>,
     pub monitors: Vec<MonitorInfo>,
+    /// Precomputed `(min_x, min_y, inv_span_x, inv_span_y)` across all active monitors for O(1) cursor normalization.
+    pub virtual_desktop_bounds: Option<(i32, i32, f32, f32)>,
     pub assignments: BTreeMap<MonitorId, WallpaperSource>,
     pub config: PersistentConfig,
     pub persist_enabled: bool,
@@ -174,6 +215,7 @@ impl DaemonState {
             palette: build_palette_info(palette_for_shader(DEFAULT_SHADER_ID), false),
             pause_reasons: BTreeSet::new(),
             monitors: Vec::new(),
+            virtual_desktop_bounds: None,
             assignments: BTreeMap::new(),
             config,
             persist_enabled,
@@ -185,6 +227,7 @@ impl DaemonState {
     /// Synchronize active monitor list while preserving existing per-monitor wallpaper assignments.
     pub fn sync_monitors(&mut self, monitors: Vec<MonitorInfo>) {
         self.monitors = monitors;
+        self.virtual_desktop_bounds = compute_virtual_desktop_bounds(&self.monitors);
         let mut next_assignments = BTreeMap::new();
         for m in &self.monitors {
             let source = self
@@ -553,6 +596,23 @@ impl DaemonState {
             assignments,
         }
     }
+}
+
+fn compute_virtual_desktop_bounds(monitors: &[MonitorInfo]) -> Option<(i32, i32, f32, f32)> {
+    let first = monitors.first()?;
+    let mut min_x = first.bounds.x;
+    let mut min_y = first.bounds.y;
+    let mut max_x = first.bounds.x + first.bounds.width as i32;
+    let mut max_y = first.bounds.y + first.bounds.height as i32;
+    for m in &monitors[1..] {
+        min_x = min_x.min(m.bounds.x);
+        min_y = min_y.min(m.bounds.y);
+        max_x = max_x.max(m.bounds.x + m.bounds.width as i32);
+        max_y = max_y.max(m.bounds.y + m.bounds.height as i32);
+    }
+    let inv_span_x = 1.0 / (max_x - min_x).max(1) as f32;
+    let inv_span_y = 1.0 / (max_y - min_y).max(1) as f32;
+    Some((min_x, min_y, inv_span_x, inv_span_y))
 }
 
 fn set_reason(set: &mut BTreeSet<PauseReason>, reason: PauseReason, active: bool) {

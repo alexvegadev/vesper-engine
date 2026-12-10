@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -7,6 +9,14 @@ use tracing::{debug, error, info, warn};
 use vesper_protocol::{
     PROTOCOL_VERSION, Request, RequestEnvelope, ResponseEnvelope, decode_line, encode_line,
 };
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::SetEvent;
+
+fn signal_wake(wake_event_raw: usize) {
+    if wake_event_raw != 0 {
+        let _ = unsafe { SetEvent(HANDLE(wake_event_raw as *mut _)) };
+    }
+}
 
 /// Envelope sent from the async Tokio IPC server to the daemon's Win32 main thread.
 pub struct IpcCommand {
@@ -14,11 +24,17 @@ pub struct IpcCommand {
     pub reply: oneshot::Sender<ResponseEnvelope>,
 }
 
-/// Start the Windows Named Pipe IPC server inside a dedicated Tokio runtime thread.
+/// Start the Windows Named Pipe IPC server (and optional `Ctrl+C` signal handler) inside a
+/// single `current_thread` Tokio runtime thread.
+///
+/// Signals `wake_event_raw` whenever a new IPC command arrives or `Ctrl+C` triggers so the
+/// daemon's Win32 main thread wakes immediately from `MsgWaitForMultipleObjectsEx`.
 ///
 /// Returns `(command_receiver, shutdown_sender, join_handle)`.
 pub fn start_ipc_server(
     pipe_full_path: String,
+    wake_event_raw: usize,
+    ctrlc_stop: Option<Arc<AtomicBool>>,
 ) -> anyhow::Result<(
     mpsc::Receiver<IpcCommand>,
     watch::Sender<bool>,
@@ -31,8 +47,7 @@ pub fn start_ipc_server(
     let handle = std::thread::Builder::new()
         .name("vesper-ipc-runtime".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
@@ -44,7 +59,15 @@ pub fn start_ipc_server(
             };
 
             rt.block_on(async move {
-                if let Err(err) = run_pipe_loop(pipe_full_path, cmd_tx, shutdown_rx, ready_tx).await
+                if let Err(err) = run_pipe_loop(
+                    pipe_full_path,
+                    cmd_tx,
+                    shutdown_rx,
+                    ready_tx,
+                    wake_event_raw,
+                    ctrlc_stop,
+                )
+                .await
                 {
                     error!(error = %err, "IPC server terminated with error");
                 }
@@ -63,6 +86,8 @@ async fn run_pipe_loop(
     cmd_tx: mpsc::Sender<IpcCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
     ready_tx: mpsc::Sender<Result<(), String>>,
+    wake_event_raw: usize,
+    ctrlc_stop: Option<Arc<AtomicBool>>,
 ) -> anyhow::Result<()> {
     let mut server = match ServerOptions::new()
         .first_pipe_instance(true)
@@ -81,6 +106,16 @@ async fn run_pipe_loop(
         }
     };
 
+    if let Some(stop_flag) = ctrlc_stop {
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                info!("received Ctrl+C; initiating clean shutdown");
+                stop_flag.store(true, Ordering::SeqCst);
+                signal_wake(wake_event_raw);
+            }
+        });
+    }
+
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -98,7 +133,7 @@ async fn run_pipe_loop(
                             .create(&pipe_path)?;
                         let tx = cmd_tx.clone();
                         tokio::spawn(async move {
-                            handle_client(connected, tx).await;
+                            handle_client(connected, tx, wake_event_raw).await;
                         });
                     }
                     Err(err) => {
@@ -112,7 +147,11 @@ async fn run_pipe_loop(
     Ok(())
 }
 
-async fn handle_client(pipe: NamedPipeServer, cmd_tx: mpsc::Sender<IpcCommand>) {
+async fn handle_client(
+    pipe: NamedPipeServer,
+    cmd_tx: mpsc::Sender<IpcCommand>,
+    wake_event_raw: usize,
+) {
     let (read_half, mut write_half) = tokio::io::split(pipe);
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -142,6 +181,7 @@ async fn handle_client(pipe: NamedPipeServer, cmd_tx: mpsc::Sender<IpcCommand>) 
                         {
                             ResponseEnvelope::error("daemon_stopping", "daemon is shutting down")
                         } else {
+                            signal_wake(wake_event_raw);
                             match reply_rx.await {
                                 Ok(resp) => resp,
                                 Err(_) => ResponseEnvelope::error(
@@ -194,7 +234,7 @@ mod tests {
         );
 
         let (cmd_rx, shutdown_tx, handle) =
-            start_ipc_server(unique_pipe.clone()).expect("start test pipe server");
+            start_ipc_server(unique_pipe.clone(), 0, None).expect("start test pipe server");
 
         // Responder thread simulating daemon main loop
         let responder = std::thread::spawn(move || {

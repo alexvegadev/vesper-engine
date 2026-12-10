@@ -13,7 +13,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vesper_audio::{
-    AudioLoopbackEngine, AutoMuteTracker, ExternalAudioState, detect_external_audible_session,
+    AudioLoopbackEngine, AutoMuteTracker, ExternalAudioMonitor, ExternalAudioState,
 };
 use vesper_host::{DesktopHost, HostEvent, WindowedConfig, current_os_version_string};
 use vesper_protocol::{
@@ -27,8 +27,13 @@ use vesper_render::{
 use vesper_theme::{DwmThemeSync, build_palette_info};
 use vesper_watcher::Win32Watcher;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, POINT};
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateMutexW, CreateWaitableTimerExW,
+    INFINITE, SetWaitableTimerEx, TIMER_ALL_ACCESS,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
+};
 use windows::core::HSTRING;
 
 use crate::ipc_server::{IpcCommand, start_ipc_server};
@@ -68,6 +73,10 @@ struct CliArgs {
     /// Override target frame rate (1–240 FPS).
     #[arg(long)]
     fps: Option<u32>,
+
+    /// Internal render scale for WGSL shaders (0.25–1.0, e.g. 0.75 cuts GPU work by 44%).
+    #[arg(long)]
+    shader_scale: Option<f32>,
 
     /// Override Named Pipe name (defaults to `vesper-engine-v1`).
     #[arg(long, default_value = DEFAULT_PIPE_NAME)]
@@ -142,57 +151,122 @@ fn build_surface_specs(host: &DesktopHost, state: &DaemonState) -> Result<Vec<Su
     Ok(specs)
 }
 
-fn normalized_desktop_cursor(monitors: &[vesper_protocol::MonitorInfo]) -> [f32; 2] {
-    if monitors.is_empty() {
+fn normalized_desktop_cursor(bounds: Option<(i32, i32, f32, f32)>) -> [f32; 2] {
+    let Some((min_x, min_y, inv_span_x, inv_span_y)) = bounds else {
         return [0.5, 0.5];
-    }
+    };
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
         return [0.5, 0.5];
     }
-
-    let min_x = monitors.iter().map(|m| m.bounds.x).min().unwrap_or(0);
-    let min_y = monitors.iter().map(|m| m.bounds.y).min().unwrap_or(0);
-    let max_x = monitors
-        .iter()
-        .map(|m| m.bounds.x + m.bounds.width as i32)
-        .max()
-        .unwrap_or(1920);
-    let max_y = monitors
-        .iter()
-        .map(|m| m.bounds.y + m.bounds.height as i32)
-        .max()
-        .unwrap_or(1080);
-
-    let span_x = (max_x - min_x).max(1) as f32;
-    let span_y = (max_y - min_y).max(1) as f32;
     [
-        ((pt.x - min_x) as f32 / span_x).clamp(0.0, 1.0),
-        ((pt.y - min_y) as f32 / span_y).clamp(0.0, 1.0),
+        ((pt.x - min_x) as f32 * inv_span_x).clamp(0.0, 1.0),
+        ((pt.y - min_y) as f32 * inv_span_y).clamp(0.0, 1.0),
     ]
 }
 
-fn install_ctrlc_handler(stop_flag: Arc<AtomicBool>) {
-    std::thread::Builder::new()
-        .name("vesper-ctrlc-watcher".into())
-        .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            rt.block_on(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    info!("received Ctrl+C; initiating clean shutdown");
-                    stop_flag.store(true, Ordering::SeqCst);
-                }
-            });
-        })
-        .ok();
+/// Event-driven Win32 waiter for the daemon's main loop:
+/// - Wakes in `< 1 ms` on any Win32 window message OR incoming Named Pipe IPC command.
+/// - Uses a Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` timer for sub-millisecond active
+///   frame pacing without modifying the global system timer period (`timeBeginPeriod`).
+struct DaemonWaiter {
+    ipc_wake: HANDLE,
+    frame_timer: Option<HANDLE>,
 }
 
-fn sync_renderer_pause(state: &DaemonState, renderer: &mut WgpuShaderBackend) {
+impl DaemonWaiter {
+    fn new() -> Result<Self> {
+        let ipc_wake = unsafe { CreateEventW(None, false, false, None) }
+            .context("CreateEventW(ipc_wake) failed")?;
+        let frame_timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok();
+        Ok(Self {
+            ipc_wake,
+            frame_timer,
+        })
+    }
+
+    fn ipc_wake_raw(&self) -> usize {
+        self.ipc_wake.0 as usize
+    }
+
+    /// Block with 0 Hz extraneous wakeups until either a Win32 message arrives, an IPC command
+    /// signals `ipc_wake`, or `timeout` expires.
+    fn wait_idle(&self, timeout: Duration) {
+        let timeout_ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        let handles = [self.ipc_wake];
+        unsafe {
+            let _ = MsgWaitForMultipleObjectsEx(
+                Some(&handles),
+                timeout_ms.max(1),
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+        }
+    }
+
+    /// Sub-millisecond frame pacing interruptible by IPC commands and Win32 events.
+    fn wait_frame(&self, remaining: Duration) {
+        if remaining < Duration::from_micros(200) {
+            return;
+        }
+        if let Some(timer) = self.frame_timer {
+            let due_100ns = -((remaining.as_nanos() / 100) as i64).max(1);
+            let armed =
+                unsafe { SetWaitableTimerEx(timer, &due_100ns, 0, None, None, None, 0) }.is_ok();
+            if armed {
+                let handles = [self.ipc_wake, timer];
+                let safety_ms = remaining
+                    .as_millis()
+                    .saturating_add(50)
+                    .min(INFINITE as u128 - 1) as u32;
+                unsafe {
+                    let _ = MsgWaitForMultipleObjectsEx(
+                        Some(&handles),
+                        safety_ms,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    );
+                }
+                return;
+            }
+        }
+        std::thread::sleep(remaining);
+    }
+}
+
+impl Drop for DaemonWaiter {
+    fn drop(&mut self) {
+        if let Some(timer) = self.frame_timer.take() {
+            let _ = unsafe { CloseHandle(timer) };
+        }
+        let _ = unsafe { CloseHandle(self.ipc_wake) };
+    }
+}
+
+fn sync_loopback_suspension(
+    state: &DaemonState,
+    renderer: &WgpuShaderBackend,
+    audio_loopback: &AudioLoopbackEngine,
+) {
+    let suspend = state.is_paused()
+        || state.host_mode == HostMode::FallbackStatic
+        || !renderer.has_shader_surface();
+    audio_loopback.set_suspended(suspend);
+}
+
+fn sync_renderer_pause(
+    state: &DaemonState,
+    renderer: &mut WgpuShaderBackend,
+    audio_loopback: &AudioLoopbackEngine,
+) {
     if state.is_paused() && !renderer.is_paused() {
         info!(reasons = %format_reasons(&state.pause_reasons), "pausing renderer");
         renderer.pause();
@@ -200,6 +274,7 @@ fn sync_renderer_pause(state: &DaemonState, renderer: &mut WgpuShaderBackend) {
         info!("resuming renderer");
         renderer.resume();
     }
+    sync_loopback_suspension(state, renderer, audio_loopback);
 }
 
 fn sync_effective_mute(
@@ -212,9 +287,9 @@ fn sync_effective_mute(
 }
 
 fn update_active_palette(state: &mut DaemonState, dwm: &mut DwmThemeSync, raw_rgb: [u8; 3]) {
-    let provisional = build_palette_info(raw_rgb, false);
-    let synced = dwm.apply_accent(provisional.accent_rgb);
-    state.palette = build_palette_info(raw_rgb, synced);
+    let mut info = build_palette_info(raw_rgb, false);
+    info.synced_to_dwm = dwm.apply_accent(info.accent_rgb);
+    state.palette = info;
 }
 
 fn main() -> Result<()> {
@@ -236,6 +311,9 @@ fn main() -> Result<()> {
 
     if let Some(fps) = args.fps {
         config.target_fps = fps.clamp(1, 240);
+    }
+    if let Some(scale) = args.shader_scale {
+        config.shader_render_scale = scale.clamp(0.25, 1.0);
     }
     if args.no_watcher {
         config.watcher_policy.pause_on_fullscreen = false;
@@ -321,6 +399,7 @@ fn main() -> Result<()> {
     );
     let mut watcher = Win32Watcher::new(watcher_policy, state.target_fps);
     let audio_loopback = AudioLoopbackEngine::start(audio_loopback_init);
+    let mut external_audio_monitor = ExternalAudioMonitor::new();
     let mut auto_mute = AutoMuteTracker::new(Duration::from_millis(1500));
     let mut last_external_audio = ExternalAudioState::default();
     let mut dwm_sync = DwmThemeSync::new(dwm_init);
@@ -340,24 +419,28 @@ fn main() -> Result<()> {
         unsafe { WgpuShaderBackend::new(&specs) }
             .context("failed to initialize wgpu composite backend")?
     };
+    renderer.set_shader_render_scale(state.config.shader_render_scale);
     renderer.set_volume(state.volume);
     sync_effective_mute(&state, &auto_mute, &mut renderer);
 
     let initial_decision = watcher.evaluate_now(state.target_fps);
     state.apply_watcher_decision(&initial_decision);
-    sync_renderer_pause(&state, &mut renderer);
+    sync_renderer_pause(&state, &mut renderer, &audio_loopback);
 
     let adapter = renderer.adapter_summary().clone();
     state.gpu_adapter = adapter.name;
     state.gpu_backend = adapter.backend;
 
-    // 4. Start Named Pipe IPC server on its background Tokio runtime.
-    let full_pipe = pipe_path(&args.pipe);
-    let (cmd_rx, shutdown_tx, ipc_thread) =
-        start_ipc_server(full_pipe).context("failed to start Named Pipe IPC server")?;
-
+    // 4. Start Named Pipe IPC server + Ctrl+C handler on a single current_thread Tokio runtime.
+    let waiter = DaemonWaiter::new()?;
     let stop_flag = Arc::new(AtomicBool::new(false));
-    install_ctrlc_handler(stop_flag.clone());
+    let full_pipe = pipe_path(&args.pipe);
+    let (cmd_rx, shutdown_tx, ipc_thread) = start_ipc_server(
+        full_pipe,
+        waiter.ipc_wake_raw(),
+        Some(stop_flag.clone()),
+    )
+    .context("failed to start Named Pipe IPC server")?;
 
     info!(
         mode = %state.host_mode,
@@ -429,22 +512,27 @@ fn main() -> Result<()> {
         if watcher_changed {
             let decision = watcher.evaluate_now(state.target_fps);
             if state.apply_watcher_decision(&decision).is_some() {
-                sync_renderer_pause(&state, &mut renderer);
+                sync_renderer_pause(&state, &mut renderer, &audio_loopback);
             }
         }
 
-        // 5b. Periodic Win32 Watcher poll (~300 ms).
+        // 5b. Periodic Win32 Watcher poll (~300 ms; skipped when locked/display-off).
         if let Some(decision) = watcher.poll_if_due(state.target_fps) {
             if state.apply_watcher_decision(&decision).is_some() {
-                sync_renderer_pause(&state, &mut renderer);
+                sync_renderer_pause(&state, &mut renderer, &audio_loopback);
             }
         }
 
         // 5c. Periodic external audio session poll (~350 ms) for automatic muting.
+        // Skip entirely when paused, manually muted, or when no wallpaper produces audio.
         if last_audio_session_poll.elapsed() >= Duration::from_millis(350) {
             last_audio_session_poll = Instant::now();
-            if state.config.audio_policy.auto_mute_on_external_audio {
-                last_external_audio = detect_external_audible_session(
+            let should_poll_audio = state.config.audio_policy.auto_mute_on_external_audio
+                && !state.is_paused()
+                && !state.muted
+                && renderer.has_unmuted_audio_surface();
+            if should_poll_audio {
+                last_external_audio = external_audio_monitor.detect(
                     own_pid,
                     state.config.audio_policy.audible_peak_threshold,
                 );
@@ -452,7 +540,7 @@ fn main() -> Result<()> {
                 last_external_audio = ExternalAudioState::default();
             }
             if let Some(now_auto_muted) = auto_mute.update(
-                state.config.audio_policy.auto_mute_on_external_audio,
+                should_poll_audio,
                 &last_external_audio,
                 Instant::now(),
             ) {
@@ -477,7 +565,7 @@ fn main() -> Result<()> {
                             if let Err(err) = unsafe { renderer.rebuild_surfaces(&new_specs) } {
                                 error!(error = %err, "failed to rebuild wgpu surfaces after desktop change");
                             }
-                            sync_renderer_pause(&state, &mut renderer);
+                            sync_renderer_pause(&state, &mut renderer, &audio_loopback);
                             sync_effective_mute(&state, &auto_mute, &mut renderer);
                         }
                         Err(err) => error!(error = %err, "failed to gather surface handles"),
@@ -514,27 +602,30 @@ fn main() -> Result<()> {
             break;
         }
 
-        // 5e. Render one frame if active, or sleep cleanly when paused (zero GPU submissions / decoding).
+        // 5e. Render one frame if active, or wait event-driven when paused (zero GPU submissions / decoding).
         if state.is_paused() || state.host_mode == HostMode::FallbackStatic {
             state.measured_fps = 0.0;
-            std::thread::sleep(Duration::from_millis(50));
+            let next_wait = watcher.time_until_next_poll().max(Duration::from_millis(10));
+            waiter.wait_idle(next_wait);
             last_frame_time = Instant::now();
             fps_window_start = Instant::now();
             fps_window_frames = 0;
             continue;
         }
 
-        // Feed live WASAPI FFT spectrum + cursor parallax into the shader backend.
-        let spec = audio_loopback.snapshot();
-        let cursor_norm = normalized_desktop_cursor(&state.monitors);
-        renderer.set_reactive_input(ReactiveFrameInput {
-            cursor_norm,
-            audio_level: spec.level,
-            bass: spec.bass,
-            mid: spec.mid,
-            treble: spec.treble,
-            bands: spec.bands,
-        });
+        // Feed live WASAPI FFT spectrum + cursor parallax only when a WGSL shader is active.
+        if renderer.has_shader_surface() {
+            let spec = audio_loopback.snapshot();
+            let cursor_norm = normalized_desktop_cursor(state.virtual_desktop_bounds);
+            renderer.set_reactive_input(ReactiveFrameInput {
+                cursor_norm,
+                audio_level: spec.level,
+                bass: spec.bass,
+                mid: spec.mid,
+                treble: spec.treble,
+                bands: spec.bands,
+            });
+        }
 
         let now = Instant::now();
         let elapsed_secs = now.duration_since(start_time).as_secs_f32();
@@ -563,11 +654,27 @@ fn main() -> Result<()> {
             fps_window_start = Instant::now();
         }
 
+        if !renderer.needs_continuous_frame_pacing() {
+            // All surfaces are settled static images or native WebView2 DirectComposition:
+            // sleep event-driven until the next watcher/audio check, Win32 event, or IPC command.
+            let mut next_wait = watcher.time_until_next_poll();
+            let audio_poll_active = state.config.audio_policy.auto_mute_on_external_audio
+                && !state.muted
+                && renderer.has_unmuted_audio_surface();
+            if audio_poll_active {
+                let audio_rem = Duration::from_millis(350)
+                    .saturating_sub(last_audio_session_poll.elapsed());
+                next_wait = next_wait.min(audio_rem);
+            }
+            waiter.wait_idle(next_wait.max(Duration::from_millis(10)));
+            continue;
+        }
+
         let paced_fps = state.effective_fps.max(1);
         let frame_budget = Duration::from_secs_f64(1.0 / paced_fps as f64);
         let spent = frame_start.elapsed();
         if spent < frame_budget {
-            std::thread::sleep(frame_budget - spent);
+            waiter.wait_frame(frame_budget - spent);
         }
     }
 
@@ -577,12 +684,13 @@ fn main() -> Result<()> {
     //    (e) drop DesktopHost (which refreshes the native Windows static wallpaper).
     info!("shutting down vesper-daemon cleanly");
     let _ = shutdown_tx.send(true);
+    let _ = ipc_thread.join();
+    drop(waiter);
     dwm_sync.restore_original();
     drop(audio_loopback);
     renderer.clear_surfaces();
     drop(renderer);
     drop(host);
-    let _ = ipc_thread.join();
 
     Ok(())
 }
@@ -729,7 +837,7 @@ fn handle_ipc_command(
         },
         Request::Pause { reason } => {
             state.add_pause_reason(reason);
-            sync_renderer_pause(state, renderer);
+            sync_renderer_pause(state, renderer, audio_loopback);
             ResponseEnvelope::ok(Response::Ack {
                 message: format!(
                     "paused (active reasons: {})",
@@ -739,7 +847,7 @@ fn handle_ipc_command(
         }
         Request::Resume { reason } => {
             state.remove_pause_reason(reason);
-            sync_renderer_pause(state, renderer);
+            sync_renderer_pause(state, renderer, audio_loopback);
             if !state.is_paused() {
                 ResponseEnvelope::ok(Response::Ack {
                     message: "resumed rendering".into(),
@@ -799,7 +907,7 @@ fn handle_ipc_command(
             watcher.set_policy(updated.clone());
             let decision = watcher.evaluate_now(state.target_fps);
             state.apply_watcher_decision(&decision);
-            sync_renderer_pause(state, renderer);
+            sync_renderer_pause(state, renderer, audio_loopback);
             ResponseEnvelope::ok(Response::Ack {
                 message: format!(
                     "updated watcher policy (fullscreen={}, session_lock={}, battery={})",
@@ -856,6 +964,8 @@ fn handle_ipc_command(
     };
 
     let _ = cmd.reply.send(response);
+    // Keep WASAPI loopback parked whenever no active surface renders an audio-reactive shader.
+    sync_loopback_suspension(state, renderer, audio_loopback);
     should_shutdown
 }
 

@@ -99,13 +99,7 @@ var<uniform> u: Uniforms;
 
 fn sample_band(idx: u32) -> f32 {
     let clamped = min(idx, 15u);
-    let vec_idx = clamped / 4u;
-    let lane = clamped % 4u;
-    let v = u.bands[vec_idx];
-    if (lane == 0u) { return v.x; }
-    if (lane == 1u) { return v.y; }
-    if (lane == 2u) { return v.z; }
-    return v.w;
+    return u.bands[clamped >> 2u][clamped & 3u];
 }
 
 struct VertexOut {
@@ -130,9 +124,11 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
 "#;
 
 const AURORA_FRAGMENT: &str = r#"
-fn hash21(p: vec2<f32>) -> f32 {
-    let h = dot(p, vec2<f32>(127.1, 311.7));
-    return fract(sin(h) * 43758.5453123);
+// Fast transcendental-free ALU hash (eliminates 32 sin() calls per pixel across 2x4-octave fbm).
+fn hash21(p_in: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p_in.x, p_in.y, p_in.x) * 0.1031);
+    p3 = p3 + dot(p3, p3.yzx + vec3<f32>(33.33));
+    return fract((p3.x + p3.y) * p3.z);
 }
 
 fn noise(p: vec2<f32>) -> f32 {
@@ -194,7 +190,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let vig = 1.0 - dot(centered, centered) * 0.55;
     col = col * clamp(vig, 0.55, 1.0);
 
-    return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(0.95)), 1.0);
+    return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
 }
 "#;
 
@@ -212,6 +208,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         in.uv.y
     );
 
+    let sin_hue_t = sin(t * 0.15);
+    let cos_hue_t = cos(t * 0.15);
+
     // 5 smooth glowing silk wave ribbons responding to FFT bands + cursor parallax
     for (var i = 0; i < 5; i = i + 1) {
         let fi = f32(i);
@@ -225,10 +224,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let dist = abs(p.y - y_offset - wave);
         let glow = (0.008 + band_energy * 0.007) / (dist + 0.012);
 
-        let hue_shift = fi * 0.22;
+        let hue_phase = 1.1 + fi * 0.22;
+        let red_wave = sin(hue_phase) * cos_hue_t + cos(hue_phase) * sin_hue_t;
         let ribbon_col = vec3<f32>(
-            0.25 + 0.55 * sin(1.1 + hue_shift + t * 0.15) * 0.5 + 0.25,
-            0.48 + 0.35 * cos(2.0 + hue_shift),
+            0.50 + 0.275 * red_wave,
+            0.48 + 0.35 * cos(2.0 + fi * 0.22),
             0.95
         );
         col = col + ribbon_col * glow * 0.19;

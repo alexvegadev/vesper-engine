@@ -2,18 +2,24 @@
 //! and open JSON feeds), Vesper `project.json` wallpaper packages + `.vesper` archives,
 //! and verified GitHub Releases self-updater.
 
+#[cfg(feature = "network")]
 pub mod catalog;
 pub mod package;
+#[cfg(feature = "updater")]
 pub mod updater;
 
 use thiserror::Error;
 
+#[cfg(feature = "network")]
 pub use catalog::{CatalogClient, CatalogEntry, CatalogProvider};
 pub use package::{
     InstalledPackage, PACKAGE_SCHEMA_VERSION, PROJECT_MANIFEST_FILE, PackageKind,
-    VesperPackageManifest, default_packages_dir, load_package_dir, pack_vesper_archive,
-    scan_packages_dir, unpack_vesper_archive, validate_relative_asset_path,
+    VesperPackageManifest, default_packages_dir, load_package_dir, scan_packages_dir,
+    validate_relative_asset_path,
 };
+#[cfg(feature = "archive")]
+pub use package::{pack_vesper_archive, unpack_vesper_archive};
+#[cfg(feature = "updater")]
 pub use updater::{
     DEFAULT_GITHUB_REPO, InstallMode, UpdateApplyOutcome, UpdateCheckResult, UpdateClient,
     VESPER_SUITE_BINARIES, VerifiedUpdate, apply_verified_update, default_update_staging_dir,
@@ -22,6 +28,7 @@ pub use updater::{
 
 #[derive(Debug, Error)]
 pub enum CatalogError {
+    #[cfg(feature = "network")]
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("I/O error: {0}")]

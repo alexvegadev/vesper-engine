@@ -46,7 +46,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 tempfile = "3.15"
 thiserror = "2.0"
-tokio = { version = "1.53", features = ["full"] }
+tokio = { version = "1.53", default-features = false }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -63,5 +63,12 @@ vesper-host = { path = "crates/vesper-host" }
 vesper-watcher = { path = "crates/vesper-watcher" }
 vesper-audio = { path = "crates/vesper-audio" }
 vesper-theme = { path = "crates/vesper-theme" }
-vesper-catalog = { path = "crates/vesper-catalog" }
+vesper-catalog = { path = "crates/vesper-catalog", default-features = false }
 vesper-render = { path = "crates/vesper-render" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

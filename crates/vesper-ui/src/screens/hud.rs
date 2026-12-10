@@ -79,7 +79,9 @@ pub fn view<'a>(
                 .into()
             } else if let Some(cache) = preview_caches.get(&item.id) {
                 let artwork = PreviewArtwork::from_source(&item.source, item.accent_rgb);
-                canvas(PreviewBanner::new(artwork, selected, cache))
+                // Row selection highlight is styled on `hud_row_button`, so the preview canvas
+                // stays static and never needs cache invalidation on Up/Down key presses.
+                canvas(PreviewBanner::new(artwork, false, cache))
                     .width(Length::Fixed(72.0))
                     .height(Length::Fixed(42.0))
                     .into()

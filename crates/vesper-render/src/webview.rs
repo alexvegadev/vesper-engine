@@ -10,7 +10,6 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use tracing::{debug, info, warn};
 use vesper_protocol::MonitorId;
@@ -22,10 +21,12 @@ use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     TrySuspendCompletedHandler,
 };
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, QS_ALLINPUT, TranslateMessage,
 };
 use windows::core::{HSTRING, Interface, PCWSTR};
 
@@ -102,25 +103,79 @@ struct ActiveWebView {
     per_source_muted: bool,
 }
 
-/// Manages embedded Edge WebView2 controllers across monitors on a dedicated STA thread.
-pub struct WebView2Manager {
+struct WebView2Runtime {
     tx: mpsc::Sender<WebCmd>,
+    wake_event_raw: usize,
     thread: Option<JoinHandle<()>>,
 }
 
-impl WebView2Manager {
-    pub fn start() -> Self {
+impl WebView2Runtime {
+    fn spawn(initial_global_muted: bool) -> Option<Self> {
+        let wake_event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
+        let wake_event_raw = wake_event.0 as usize;
         let (tx, rx) = mpsc::channel::<WebCmd>();
         let thread = thread::Builder::new()
             .name("vesper-webview2-sta".into())
-            .spawn(move || run_sta_loop(rx))
+            .spawn(move || run_sta_loop(rx, wake_event_raw, initial_global_muted))
             .ok();
-
-        Self { tx, thread }
+        if thread.is_none() {
+            let _ = unsafe { CloseHandle(wake_event) };
+            return None;
+        }
+        Some(Self {
+            tx,
+            wake_event_raw,
+            thread,
+        })
     }
 
+    fn send(&self, cmd: WebCmd) {
+        if self.tx.send(cmd).is_ok() {
+            let _ = unsafe { SetEvent(HANDLE(self.wake_event_raw as *mut _)) };
+        }
+    }
+}
+
+impl Drop for WebView2Runtime {
+    fn drop(&mut self) {
+        self.send(WebCmd::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let _ = unsafe { CloseHandle(HANDLE(self.wake_event_raw as *mut _)) };
+    }
+}
+
+/// Manages embedded Edge WebView2 controllers across monitors on a lazily-spawned,
+/// event-driven STA thread (`MsgWaitForMultipleObjectsEx` — zero idle CPU wakeups).
+pub struct WebView2Manager {
+    runtime: Option<WebView2Runtime>,
+    global_muted: bool,
+}
+
+impl WebView2Manager {
+    /// Create a lazy `WebView2Manager`. No STA thread is spawned until [`Self::attach`] is called.
+    pub fn start() -> Self {
+        Self {
+            runtime: None,
+            global_muted: true,
+        }
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.runtime.is_some()
+    }
+
+    fn ensure_runtime(&mut self) -> Option<&WebView2Runtime> {
+        if self.runtime.is_none() {
+            self.runtime = WebView2Runtime::spawn(self.global_muted);
+        }
+        self.runtime.as_ref()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn attach(
-        &self,
+        &mut self,
         monitor_id: MonitorId,
         parent_hwnd: isize,
         width: u32,
@@ -129,54 +184,58 @@ impl WebView2Manager {
         muted: bool,
         paused: bool,
     ) {
-        let _ = self.tx.send(WebCmd::Attach {
-            monitor_id,
-            parent_hwnd,
-            width,
-            height,
-            url,
-            muted,
-            paused,
-        });
+        if let Some(rt) = self.ensure_runtime() {
+            rt.send(WebCmd::Attach {
+                monitor_id,
+                parent_hwnd,
+                width,
+                height,
+                url,
+                muted,
+                paused,
+            });
+        }
     }
 
-    pub fn detach(&self, monitor_id: &MonitorId) {
-        let _ = self.tx.send(WebCmd::Detach {
-            monitor_id: monitor_id.clone(),
-        });
+    pub fn detach(&mut self, monitor_id: &MonitorId) {
+        if let Some(rt) = &self.runtime {
+            rt.send(WebCmd::Detach {
+                monitor_id: monitor_id.clone(),
+            });
+        }
     }
 
-    pub fn detach_all(&self) {
-        let _ = self.tx.send(WebCmd::DetachAll);
+    pub fn detach_all(&mut self) {
+        if let Some(rt) = &self.runtime {
+            rt.send(WebCmd::DetachAll);
+        }
     }
 
-    pub fn resize(&self, monitor_id: &MonitorId, width: u32, height: u32) {
-        let _ = self.tx.send(WebCmd::Resize {
-            monitor_id: monitor_id.clone(),
-            width,
-            height,
-        });
+    pub fn resize(&mut self, monitor_id: &MonitorId, width: u32, height: u32) {
+        if let Some(rt) = &self.runtime {
+            rt.send(WebCmd::Resize {
+                monitor_id: monitor_id.clone(),
+                width,
+                height,
+            });
+        }
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        let _ = self.tx.send(WebCmd::SetPaused(paused));
+    pub fn set_paused(&mut self, paused: bool) {
+        if let Some(rt) = &self.runtime {
+            rt.send(WebCmd::SetPaused(paused));
+        }
     }
 
-    pub fn set_muted(&self, muted: bool) {
-        let _ = self.tx.send(WebCmd::SetMuted(muted));
-    }
-}
-
-impl Drop for WebView2Manager {
-    fn drop(&mut self) {
-        let _ = self.tx.send(WebCmd::Shutdown);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+    pub fn set_muted(&mut self, muted: bool) {
+        self.global_muted = muted;
+        if let Some(rt) = &self.runtime {
+            rt.send(WebCmd::SetMuted(muted));
         }
     }
 }
 
-fn run_sta_loop(rx: mpsc::Receiver<WebCmd>) {
+fn run_sta_loop(rx: mpsc::Receiver<WebCmd>, wake_event_raw: usize, initial_global_muted: bool) {
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     if hr.is_err() {
         warn!(hr = ?hr, "WebView2 STA CoInitializeEx failed");
@@ -186,7 +245,8 @@ fn run_sta_loop(rx: mpsc::Receiver<WebCmd>) {
     let env_slot: Rc<RefCell<Option<ICoreWebView2Environment>>> = Rc::new(RefCell::new(None));
     let views: Rc<RefCell<HashMap<MonitorId, ActiveWebView>>> =
         Rc::new(RefCell::new(HashMap::new()));
-    let mut global_muted = true;
+    let mut global_muted = initial_global_muted;
+    let wake_handles = [HANDLE(wake_event_raw as *mut _)];
 
     loop {
         // Pump STA COM / WebView2 Win32 messages.
@@ -275,7 +335,16 @@ fn run_sta_loop(rx: mpsc::Receiver<WebCmd>) {
         if should_exit {
             break;
         }
-        thread::sleep(Duration::from_millis(12));
+
+        // Sleep cleanly with 0 Hz CPU wakeups until either a Win32/COM message or WebCmd arrives.
+        unsafe {
+            let _ = MsgWaitForMultipleObjectsEx(
+                Some(&wake_handles),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+        }
     }
 
     for (_, v) in views.borrow_mut().drain() {

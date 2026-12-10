@@ -5428,7 +5428,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -6054,6 +6053,7 @@ dependencies = [
  "vesper-theme",
  "webview2-com",
  "wgpu 24.0.5",
+ "windows 0.58.0",
  "windows 0.61.3",
  "windows-core 0.61.2",
 ]

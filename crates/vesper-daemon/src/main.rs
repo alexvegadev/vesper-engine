@@ -2,6 +2,8 @@
 
 mod ipc_server;
 mod state;
+mod tray;
+mod ui_launcher;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,8 +19,8 @@ use vesper_audio::{
 };
 use vesper_host::{DesktopHost, HostEvent, WindowedConfig, current_os_version_string};
 use vesper_protocol::{
-    AudioStatus, DEFAULT_PIPE_NAME, HostMode, Request, Response, ResponseEnvelope, VideoFit,
-    WallpaperSource, pipe_path,
+    AudioStatus, DEFAULT_PIPE_NAME, HostMode, PauseReason, Request, Response, ResponseEnvelope,
+    TargetMonitor, UiActivationCommand, VideoFit, WallpaperSource, pipe_path,
 };
 use vesper_render::{
     ReactiveFrameInput, RenderBackend, SurfaceAttachSpec, WgpuShaderBackend, builtin_shaders,
@@ -38,6 +40,7 @@ use windows::core::HSTRING;
 
 use crate::ipc_server::{IpcCommand, start_ipc_server};
 use crate::state::{DaemonState, PersistentConfig};
+use crate::tray::{DaemonTrayHandle, TrayCommand, TrayStateSnapshot};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -93,6 +96,10 @@ struct CliArgs {
     /// Disable WASAPI audio loopback capture (useful for automated tests).
     #[arg(long)]
     no_audio: bool,
+
+    /// Disable the Windows system tray icon and global hotkey (`Ctrl+Alt+Space`).
+    #[arg(long)]
+    no_tray: bool,
 }
 
 /// RAII guard for the per-pipe Windows named mutex preventing duplicate daemon instances.
@@ -292,6 +299,52 @@ fn update_active_palette(state: &mut DaemonState, dwm: &mut DwmThemeSync, raw_rg
     state.palette = info;
 }
 
+fn build_tray_snapshot(state: &DaemonState) -> TrayStateSnapshot {
+    let active_scene = state
+        .monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| state.monitors.first())
+        .and_then(|m| state.assignments.get(&m.id))
+        .map(WallpaperSource::label)
+        .unwrap_or_else(|| "No wallpaper".into());
+
+    let (status_header, tooltip) = if state.host_mode == HostMode::FallbackStatic {
+        (
+            "Vesper Engine — Static Fallback".to_string(),
+            "Vesper Engine — Static Fallback".to_string(),
+        )
+    } else if state.is_paused() {
+        let reasons = format_reasons(&state.pause_reasons);
+        (
+            format!("Vesper Engine — Paused ({reasons})"),
+            format!("Vesper Engine — Paused ({reasons})"),
+        )
+    } else {
+        (
+            format!("Vesper Engine — Live · {active_scene}"),
+            format!("Vesper Engine — Live · {active_scene}"),
+        )
+    };
+
+    // Windows tray tooltip is capped at 127 UTF-16 code units.
+    let tooltip_clamped = if tooltip.chars().count() > 120 {
+        let mut s: String = tooltip.chars().take(117).collect();
+        s.push_str("...");
+        s
+    } else {
+        tooltip
+    };
+
+    TrayStateSnapshot {
+        status_header,
+        tooltip: tooltip_clamped,
+        paused: state.is_paused(),
+        muted: state.muted,
+        startup_enabled: state.startup.enabled,
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -431,7 +484,9 @@ fn main() -> Result<()> {
     state.gpu_adapter = adapter.name;
     state.gpu_backend = adapter.backend;
 
-    // 4. Start Named Pipe IPC server + Ctrl+C handler on a single current_thread Tokio runtime.
+    // 4. Start Named Pipe IPC server + Ctrl+C handler on a single current_thread Tokio runtime,
+    //    and initialize the resident Windows system tray icon & global hotkey thread.
+    state.startup = vesper_host::query_startup_status();
     let waiter = DaemonWaiter::new()?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let full_pipe = pipe_path(&args.pipe);
@@ -441,6 +496,18 @@ fn main() -> Result<()> {
         Some(stop_flag.clone()),
     )
     .context("failed to start Named Pipe IPC server")?;
+
+    let mut tray_handle = if args.no_tray || args.windowed {
+        state.hotkey_label = "Disabled".into();
+        None
+    } else {
+        let handle = DaemonTrayHandle::start(build_tray_snapshot(&state), waiter.ipc_wake_raw());
+        state.hotkey_label = handle
+            .as_ref()
+            .map(|h| h.hotkey_label.clone())
+            .unwrap_or_else(|| "Unavailable".into());
+        handle
+    };
 
     info!(
         mode = %state.host_mode,
@@ -509,10 +576,13 @@ fn main() -> Result<()> {
             }
         }
 
+        let mut tray_dirty = false;
+
         if watcher_changed {
             let decision = watcher.evaluate_now(state.target_fps);
             if state.apply_watcher_decision(&decision).is_some() {
                 sync_renderer_pause(&state, &mut renderer, &audio_loopback);
+                tray_dirty = true;
             }
         }
 
@@ -520,6 +590,7 @@ fn main() -> Result<()> {
         if let Some(decision) = watcher.poll_if_due(state.target_fps) {
             if state.apply_watcher_decision(&decision).is_some() {
                 sync_renderer_pause(&state, &mut renderer, &audio_loopback);
+                tray_dirty = true;
             }
         }
 
@@ -578,10 +649,79 @@ fn main() -> Result<()> {
                     state.sync_monitors(host.monitors().to_vec());
                 }
             }
+            tray_dirty = true;
+        }
+
+        // 5c-bis. Process system tray icon & global hotkey commands.
+        if let Some(tray) = &tray_handle {
+            while let Some(tray_cmd) = tray.try_recv() {
+                match tray_cmd {
+                    TrayCommand::OpenMainWindow => {
+                        ui_launcher::dispatch_ui_command_async(
+                            &args.pipe,
+                            UiActivationCommand::OpenMain,
+                        );
+                    }
+                    TrayCommand::ToggleQuickSwitcher => {
+                        ui_launcher::dispatch_ui_command_async(
+                            &args.pipe,
+                            UiActivationCommand::ToggleHud,
+                        );
+                    }
+                    TrayCommand::NextWallpaper => {
+                        match state.next_shader(&TargetMonitor::All) {
+                            Ok(updates) => {
+                                let _ = apply_renderer_updates(
+                                    &mut renderer,
+                                    &updates,
+                                    "tray next wallpaper".into(),
+                                );
+                                if let Some(rgb) = state.primary_shader_accent() {
+                                    update_active_palette(&mut state, &mut dwm_sync, rgb);
+                                }
+                                sync_loopback_suspension(&state, &renderer, &audio_loopback);
+                                tray_dirty = true;
+                            }
+                            Err(err) => warn!(error = %err, "tray next wallpaper failed"),
+                        }
+                    }
+                    TrayCommand::TogglePause => {
+                        if state.is_paused() {
+                            state.remove_pause_reason(PauseReason::Manual);
+                        } else {
+                            state.add_pause_reason(PauseReason::Manual);
+                        }
+                        sync_renderer_pause(&state, &mut renderer, &audio_loopback);
+                        tray_dirty = true;
+                    }
+                    TrayCommand::ToggleMute => {
+                        state.set_muted(!state.muted);
+                        sync_effective_mute(&state, &auto_mute, &mut renderer);
+                        tray_dirty = true;
+                    }
+                    TrayCommand::SetStartup(enabled) => {
+                        match vesper_host::set_startup_enabled(enabled) {
+                            Ok(status) => state.startup = status,
+                            Err(err) => {
+                                warn!(error = %err, "tray startup toggle failed");
+                                state.startup = vesper_host::query_startup_status();
+                            }
+                        }
+                        tray_dirty = true;
+                    }
+                    TrayCommand::QuitAll => {
+                        info!("Quit Vesper Engine selected from tray; stopping UI and daemon");
+                        ui_launcher::notify_ui_quit_sync(&args.pipe);
+                        stop_flag.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
         }
 
         // 5d. Process all pending IPC requests from CLI/UI clients.
         while let Ok(cmd) = cmd_rx.try_recv() {
+            tray_dirty = true;
             let should_quit = handle_ipc_command(
                 cmd,
                 &mut state,
@@ -596,6 +736,10 @@ fn main() -> Result<()> {
                 stop_flag.store(true, Ordering::SeqCst);
                 break;
             }
+        }
+
+        if tray_dirty && let Some(tray) = &mut tray_handle {
+            tray.sync_state(build_tray_snapshot(&state));
         }
 
         if stop_flag.load(Ordering::Relaxed) {
@@ -679,10 +823,12 @@ fn main() -> Result<()> {
     }
 
     // 6. Clean, ordered teardown:
-    //    (a) stop IPC server, (b) restore original Windows DWM accent if synced,
-    //    (c) stop WASAPI loopback, (d) drop wgpu swapchains, video decoders & WebView2 BEFORE HWNDs,
-    //    (e) drop DesktopHost (which refreshes the native Windows static wallpaper).
+    //    (a) drop tray & global hotkey thread immediately so tray icon vanishes cleanly,
+    //    (b) stop IPC server, (c) restore original Windows DWM accent if synced,
+    //    (d) stop WASAPI loopback, (e) drop wgpu swapchains, video decoders & WebView2 BEFORE HWNDs,
+    //    (f) drop DesktopHost (which refreshes the native Windows static wallpaper).
     info!("shutting down vesper-daemon cleanly");
+    drop(tray_handle);
     let _ = shutdown_tx.send(true);
     let _ = ipc_thread.join();
     drop(waiter);
@@ -710,6 +856,7 @@ fn handle_ipc_command(
 
     let response = match cmd.request {
         Request::Status => {
+            state.startup = vesper_host::query_startup_status();
             let spec = audio_loopback.snapshot();
             let audio_status = AudioStatus {
                 loopback_active: audio_loopback.is_active(),
@@ -955,6 +1102,19 @@ fn handle_ipc_command(
                 },
             })
         }
+        Request::SetStartup { enabled } => match vesper_host::set_startup_enabled(enabled) {
+            Ok(status) => {
+                state.startup = status;
+                ResponseEnvelope::ok(Response::Ack {
+                    message: if enabled {
+                        "Windows logon startup enabled".into()
+                    } else {
+                        "Windows logon startup disabled".into()
+                    },
+                })
+            }
+            Err(err) => ResponseEnvelope::error("startup_error", err.to_string()),
+        },
         Request::Shutdown => {
             should_shutdown = true;
             ResponseEnvelope::ok(Response::Ack {

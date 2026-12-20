@@ -1,14 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod app_icon;
 mod ipc_client;
 mod library;
 mod monitor_cursor;
 mod screens;
+mod single_instance;
 mod style;
 mod thumbs;
-mod tray;
 mod widgets;
 mod win32_chrome;
 
@@ -17,15 +16,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clap::Parser;
 use iced::daemon;
 use tracing_subscriber::EnvFilter;
-use vesper_protocol::DEFAULT_PIPE_NAME;
+use vesper_protocol::{DEFAULT_PIPE_NAME, UiActivationCommand};
 
 use crate::app::VesperApp;
-use crate::tray::TrayAndHotkeyGuard;
+use crate::single_instance::UiInstanceGuard;
 
 static RESTART_AFTER_EXIT: AtomicBool = AtomicBool::new(false);
 
 /// Mark `vesper-ui` to relaunch into the newly replaced executable immediately after
-/// `iced::daemon` exits and the system tray/global hotkey guard is cleanly dropped.
+/// `iced::daemon` exits and the single-instance mutex is cleanly dropped.
 pub fn request_restart_after_exit() {
     RESTART_AFTER_EXIT.store(true, Ordering::SeqCst);
 }
@@ -34,23 +33,28 @@ pub fn request_restart_after_exit() {
 #[command(
     name = "vesper-ui",
     version,
-    about = "Vesper Engine native control center, system tray, and Quick Switcher HUD"
+    about = "Vesper Engine native control center and Quick Switcher HUD"
 )]
 pub struct UiArgs {
     /// Named Pipe name of the target `vesper-daemon` instance.
     #[arg(long, default_value = DEFAULT_PIPE_NAME)]
     pub pipe: String,
 
-    /// Start minimized to the Windows system tray (no initial window).
-    #[arg(long)]
-    pub tray: bool,
-
     /// Open the floating Quick Switcher HUD immediately on startup.
     #[arg(long)]
     pub hud: bool,
 
-    /// Disable system tray icon and global hotkey registration (useful for automated tests).
+    /// Do not automatically start `vesper-daemon` if it is offline on startup.
     #[arg(long)]
+    pub no_auto_daemon: bool,
+
+    /// Deprecated compatibility flag: the system tray now lives in `vesper-daemon`.
+    /// Ensures `vesper-daemon` is running and exits immediately without opening a window.
+    #[arg(long, hide = true)]
+    pub tray: bool,
+
+    /// Deprecated compatibility flag (no-op; system tray is owned by `vesper-daemon`).
+    #[arg(long, hide = true)]
     pub no_tray: bool,
 }
 
@@ -72,23 +76,34 @@ fn main() -> anyhow::Result<()> {
 
     let args = UiArgs::parse();
 
-    // Initialize Windows system tray icon & global hotkey on the main UI thread before
-    // entering iced/winit's Win32 message loop so WM_HOTKEY and tray notifications fire.
-    let tray_guard = if args.no_tray {
-        None
+    // Legacy v0.1.2 compatibility: `vesper-ui --tray` now delegates to `vesper-daemon`
+    // (which owns the system tray and hotkey) and exits immediately with zero idle RAM.
+    if args.tray {
+        if !ipc_client::is_daemon_running(&args.pipe) {
+            let _ = ipc_client::spawn_daemon_process(&args.pipe);
+        }
+        return Ok(());
+    }
+
+    let activation_cmd = if args.hud {
+        UiActivationCommand::ToggleHud
     } else {
-        Some(TrayAndHotkeyGuard::init())
+        UiActivationCommand::OpenMain
     };
-    let shell_bridge = tray_guard.as_ref().map(|g| g.bridge.clone());
+
+    let Some(instance_guard) = UiInstanceGuard::acquire_or_notify(&args.pipe, activation_cmd)?
+    else {
+        return Ok(());
+    };
 
     daemon(VesperApp::title, VesperApp::update, VesperApp::view)
         .default_font(crate::style::UI_FONT)
         .subscription(VesperApp::subscription)
         .theme(VesperApp::theme)
         .style(VesperApp::style)
-        .run_with(move || VesperApp::new(args, shell_bridge))?;
+        .run_with(move || VesperApp::new(args))?;
 
-    drop(tray_guard);
+    drop(instance_guard);
     if RESTART_AFTER_EXIT.load(Ordering::SeqCst) {
         vesper_catalog::restart_current_process()?;
     }

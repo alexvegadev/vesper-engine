@@ -11,6 +11,7 @@
 !define APP_PUBLISHER "Vesper Engine Contributors"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VesperEngine"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define STARTUP_APPROVED_KEY "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
 Name "${APP_NAME} ${VERSION}"
 OutFile "..\dist\vesper-engine-${VERSION}-setup.exe"
@@ -64,9 +65,11 @@ Section "Vesper Engine (Core Daemon, CLI & UI)" SecCore
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
-Section "Start Vesper Engine with Windows (Minimized to Tray)" SecAutostart
+Section "Start Vesper Engine with Windows (Background Daemon & Tray)" SecAutostart
   WriteRegStr HKCU "${RUN_KEY}" "VesperEngineDaemon" '"$INSTDIR\vesper-daemon.exe"'
-  WriteRegStr HKCU "${RUN_KEY}" "VesperEngineUI" '"$INSTDIR\vesper-ui.exe" --tray'
+  ; Clean up legacy v0.1.2 UI autostart entry (system tray now lives in vesper-daemon)
+  DeleteRegValue HKCU "${RUN_KEY}" "VesperEngineUI"
+  DeleteRegValue HKCU "${STARTUP_APPROVED_KEY}" "VesperEngineUI"
 SectionEnd
 
 Section "Uninstall"
@@ -86,5 +89,7 @@ Section "Uninstall"
 
   DeleteRegValue HKCU "${RUN_KEY}" "VesperEngineDaemon"
   DeleteRegValue HKCU "${RUN_KEY}" "VesperEngineUI"
+  DeleteRegValue HKCU "${STARTUP_APPROVED_KEY}" "VesperEngineDaemon"
+  DeleteRegValue HKCU "${STARTUP_APPROVED_KEY}" "VesperEngineUI"
   DeleteRegKey HKCU "${UNINST_KEY}"
 SectionEnd

@@ -35,9 +35,10 @@
   - Lock-free 512-point `rustfft` WASAPI loopback spectrum analyzer feeding 16-band bass/mid/treble uniforms into shaders.
   - Optional automatic wallpaper muting (`IAudioSessionManager2`) with hysteresis whenever another application plays audible sound.
   - Real-time dominant accent extraction guaranteed to meet **WCAG 2.1 AA (≥ 4.5:1)** contrast, plus opt-in Windows DWM accent sync that safely backs up and restores your original registry colors.
-- **Frameless GPU UI, System Tray & Quick Switcher HUD**
-  - Custom frameless `iced` (`wgpu`) control center with native drag/resize chrome, interactive multi-monitor map, GPU-cached previews, and 5 themes.
-  - Global **`Ctrl + Alt + Space`** floating Quick Switcher HUD anchored to the monitor under your cursor.
+- **Resident Startup Daemon, System Tray & On-Demand GPU UI**
+  - Single lightweight background process (`vesper-daemon.exe`) at Windows logon owning the desktop surfaces, dynamic Windows system tray icon, and global **`Ctrl + Alt + Space`** hotkey — zero idle UI RAM/VRAM.
+  - Built-in Windows startup management (`HKCU\...\Run` + Task Manager `StartupApproved` detection) toggleable from Settings, the system tray menu, and `vesper-cli startup`.
+  - Single-instance frameless `iced` (`wgpu`) control center and Quick Switcher HUD launched on demand and cleanly exited on close.
 - **Online Catalogs, `.vesper` Packages & Verified Updates**
   - Built-in **MotionBGS** (4K/HD live MP4), **LiveWallpapers4Free** (live MP4), **Wallhaven** (UHD art), **Bing Daily** (daily UHD), and **DenverCoder1** (minimalist collection) catalogs — matching Aura's built-in sources with live GPU thumbnail previews, streaming downloads, and SHA-256 verification.
   - Portable `project.json` wallpaper packages and `.vesper` archives with path-traversal and zip-slip protection.
@@ -51,17 +52,19 @@ Vesper Engine separates desktop rendering from user interface and CLI tooling ov
 
 ```mermaid
 flowchart LR
-    UI["vesper-ui\nFrameless iced GUI + Tray + HUD"] -->|Named Pipe IPC| Daemon
+    UI["vesper-ui\nOn-Demand Frameless iced GUI + HUD"] -->|Named Pipe IPC| Daemon
     CLI["vesper-cli\nCLI & Diagnostics"] -->|Named Pipe IPC| Daemon
 
-    subgraph Daemon["vesper-daemon (Single-Instance Background Process)"]
-        Host["vesper-host\nProgman / WorkerW / DPI"]
+    subgraph Daemon["vesper-daemon (Single-Instance Resident Process)"]
+        Host["vesper-host\nProgman / WorkerW / DPI / Startup"]
+        Tray["System Tray + Ctrl+Alt+Space Hotkey\n(Dedicated Win32 Thread)"]
         Render["vesper-render\nwgpu DX12 + MF D3D11VA + WebView2"]
         Watcher["vesper-watcher\nFullscreen / Battery / Lock"]
         Audio["vesper-audio\nWASAPI FFT + Auto-Mute"]
         Theme["vesper-theme\nWCAG AA Palette + DWM Sync"]
     end
 
+    Tray -.->|Activate / Spawn| UI
     Catalog["vesper-catalog\nBing / Wallhaven / .vesper / Updater"] --> UI
     Catalog --> CLI
     Catalog --> Daemon
@@ -71,10 +74,10 @@ flowchart LR
 
 | Crate | Purpose |
 | :--- | :--- |
-| [`crates/vesper-daemon`](crates/vesper-daemon) | Resident single-instance background service owning desktop surfaces, render loop, and IPC server |
-| [`crates/vesper-ui`](crates/vesper-ui) | GPU-accelerated frameless `iced` control center, system tray icon, and `Ctrl+Alt+Space` Quick Switcher HUD |
-| [`crates/vesper-cli`](crates/vesper-cli) | Scriptable CLI controller (`--json` supported) and Explorer desktop topology prober |
-| [`crates/vesper-host`](crates/vesper-host) | Win32 `Progman`/`WorkerW` attachment (Win10 & Win11 24H2+), `PerMonitorV2` DPI, and display/session events |
+| [`crates/vesper-daemon`](crates/vesper-daemon) | Resident single-instance background service owning desktop surfaces, system tray, global hotkey, render loop, and IPC server |
+| [`crates/vesper-ui`](crates/vesper-ui) | Single-instance, on-demand GPU-accelerated frameless `iced` control center and `Ctrl+Alt+Space` Quick Switcher HUD |
+| [`crates/vesper-cli`](crates/vesper-cli) | Scriptable CLI controller (`--json` supported), Windows startup manager, and Explorer desktop topology prober |
+| [`crates/vesper-host`](crates/vesper-host) | Win32 `Progman`/`WorkerW` attachment (Win10 & Win11 24H2+), `PerMonitorV2` DPI, shared app icon, Windows logon startup registry, and display/session events |
 | [`crates/vesper-render`](crates/vesper-render) | Unified render backend: `wgpu` WGSL shaders & images, Media Foundation D3D11VA video, and Edge WebView2 |
 | [`crates/vesper-watcher`](crates/vesper-watcher) | Fullscreen game/app detection, battery/Battery Saver rules, and composable pause policy engine |
 | [`crates/vesper-audio`](crates/vesper-audio) | WASAPI loopback capture, 16-band `rustfft` spectrum analysis, and external-audio auto-mute |
@@ -114,14 +117,14 @@ This produces three binaries in `target\release\`:
 ### Run Vesper Engine
 
 ```powershell
-# Start the background wallpaper daemon
+# Start the resident background daemon (attaches wallpaper + system tray + Ctrl+Alt+Space)
 Start-Process .\target\release\vesper-daemon.exe
 
-# Launch the frameless control center (or pass --tray to start minimized in the tray)
+# Or launch the frameless control center directly (auto-starts vesper-daemon if offline)
 Start-Process .\target\release\vesper-ui.exe
 ```
 
-> **Tip:** Press **`Ctrl + Alt + Space`** anytime to open the floating Quick Switcher HUD on the monitor containing your mouse cursor. To preview in a normal window without attaching to the desktop, run `vesper-daemon.exe --windowed`.
+> **Tip:** Closing `vesper-ui` exits the UI process cleanly to free all UI GPU/RAM while `vesper-daemon` keeps your wallpaper and system tray active. Press **`Ctrl + Alt + Space`** anytime to summon the floating Quick Switcher HUD on the monitor under your cursor, or run `vesper-daemon.exe --windowed` to preview in a normal window without attaching to the desktop.
 
 ---
 
@@ -162,6 +165,11 @@ All `vesper-cli` commands accept `--json` for scripting and `--pipe <name>` to t
 
 # Diagnose Windows Explorer Progman/WorkerW desktop hierarchy (no daemon required)
 .\target\release\vesper-cli.exe probe --spawn-workerw
+
+# Manage Windows logon startup (HKCU\...\Run + Task Manager StartupApproved sync)
+.\target\release\vesper-cli.exe startup status
+.\target\release\vesper-cli.exe startup enable
+.\target\release\vesper-cli.exe startup disable
 
 # Check for updates or cleanly stop the daemon and restore the native Windows wallpaper
 .\target\release\vesper-cli.exe update

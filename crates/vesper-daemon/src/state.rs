@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use vesper_protocol::{
     AudioPolicy, AudioStatus, BatteryPolicy, DaemonStatus, HostMode, MonitorId, MonitorInfo,
-    PROTOCOL_VERSION, PaletteInfo, PauseReason, TargetMonitor, ThemePolicy, TopologyKind, VideoFit,
-    WallpaperAssignment, WallpaperSource, WatcherPolicy, WatcherStatus,
+    PROTOCOL_VERSION, PaletteInfo, PauseReason, StartupStatus, TargetMonitor, ThemePolicy,
+    TopologyKind, VideoFit, WallpaperAssignment, WallpaperSource, WatcherPolicy, WatcherStatus,
 };
 use vesper_render::{
     DEFAULT_SHADER_ID, builtin_shaders, find_builtin_shader, normalize_web_wallpaper_url,
@@ -182,6 +182,8 @@ pub struct DaemonState {
     /// Precomputed `(min_x, min_y, inv_span_x, inv_span_y)` across all active monitors for O(1) cursor normalization.
     pub virtual_desktop_bounds: Option<(i32, i32, f32, f32)>,
     pub assignments: BTreeMap<MonitorId, WallpaperSource>,
+    pub startup: StartupStatus,
+    pub hotkey_label: String,
     pub config: PersistentConfig,
     pub persist_enabled: bool,
 }
@@ -217,6 +219,8 @@ impl DaemonState {
             monitors: Vec::new(),
             virtual_desktop_bounds: None,
             assignments: BTreeMap::new(),
+            startup: StartupStatus::default(),
+            hotkey_label: String::new(),
             config,
             persist_enabled,
         };
@@ -592,6 +596,8 @@ impl DaemonState {
             audio,
             palette: self.palette.clone(),
             theme_policy: self.config.theme_policy.clone(),
+            startup: self.startup.clone(),
+            hotkey_label: self.hotkey_label.clone(),
             monitors: self.monitors.clone(),
             assignments,
         }

@@ -51,9 +51,22 @@
       <RegistryValue Root="HKCU" Key="Software\VesperEngine" Name="installed" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
+    <Component Id="VesperAutostart" Directory="INSTALLFOLDER" Guid="9A11E901-01A4-4821-A0E2-43A2F01D7705">
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Microsoft\Windows\CurrentVersion\Run"
+        Name="VesperEngineDaemon"
+        Type="string"
+        Value="&quot;[INSTALLFOLDER]vesper-daemon.exe&quot;"
+        KeyPath="yes" />
+    </Component>
+
     <Feature Id="MainFeature" Title="Vesper Engine" Level="1">
       <ComponentGroupRef Id="VesperBinaries" />
       <ComponentRef Id="StartMenuShortcuts" />
+      <Feature Id="AutostartFeature" Title="Start with Windows (Background Daemon &amp; Tray)" Level="1">
+        <ComponentRef Id="VesperAutostart" />
+      </Feature>
     </Feature>
   </Package>
 </Wix>

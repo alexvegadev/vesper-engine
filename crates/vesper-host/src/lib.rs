@@ -5,14 +5,18 @@
 //! recovery (`TaskbarCreated`), and display-change notifications (`WM_DISPLAYCHANGE`).
 
 pub mod dpi;
+pub mod icon;
 pub mod monitor;
+pub mod startup;
 pub mod window;
 pub mod workerw;
 
 use thiserror::Error;
 
 pub use dpi::{enable_per_monitor_v2_dpi, get_monitor_dpi};
+pub use icon::{encode_vesper_ico, generate_vesper_icon_rgba};
 pub use monitor::enumerate_monitors;
+pub use startup::{query_startup_status, resolve_daemon_exe_path, set_startup_enabled};
 pub use window::{DesktopHost, HostEvent, HostSurfaceWindow, WindowedConfig};
 pub use workerw::{
     DesktopAttachment, DesktopProbeReport, WindowSummary, current_os_version_string,
@@ -33,4 +37,6 @@ pub enum HostError {
     NoMonitorsFound,
     #[error("invalid window handle")]
     InvalidWindowHandle,
+    #[error("Windows startup management unavailable: {reason}")]
+    StartupUnavailable { reason: String },
 }

@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use raw_window_handle::RawWindowHandle;
 use tracing::{debug, info, warn};
 use vesper_protocol::{MonitorId, VideoFit, WallpaperSource};
-use vesper_theme::extract_dominant_accent_bgra;
+use vesper_theme::{extract_dominant_accent_bgra_strided, extract_dominant_accent_rgba};
 use wgpu::util::DeviceExt;
 
 use crate::backend::{FrameMetrics, RenderBackend, SurfaceAttachSpec};
@@ -13,9 +13,13 @@ use crate::shaders::{
     DEFAULT_SHADER_ID, ReactiveFrameInput, ShaderUniforms, builtin_shaders, find_builtin_shader,
     full_wgsl_source,
 };
-use crate::video_mf::MfVideoPlayer;
+use crate::video_mf::{
+    MfVideoPlayer, PALETTE_SAMPLE_HEIGHT, PALETTE_SAMPLE_WIDTH, SharedD3d11VideoDevice,
+};
 use crate::webview::{WebView2Manager, normalize_web_wallpaper_url};
 use crate::RenderError;
+use windows_dx12::Win32::Foundation::HANDLE as Dx12Handle;
+use windows_dx12::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
 
 /// Information about the active `wgpu` GPU adapter.
 #[derive(Debug, Clone)]
@@ -26,13 +30,15 @@ pub struct AdapterSummary {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct VideoQuadUniforms {
     surface_size: [f32; 2],
     video_size: [f32; 2],
     /// 0 = Cover, 1 = Contain, 2 = Stretch
     fit_mode: u32,
-    _pad: [u32; 3],
+    /// 1 = manual sRGB -> linear decode (for zero-copy DX12 `Bgra8Unorm` shared video textures)
+    srgb_decode: u32,
+    _pad: [u32; 2],
 }
 
 const VIDEO_QUAD_WGSL: &str = r#"
@@ -40,7 +46,7 @@ struct VideoUniforms {
     surface_size: vec2<f32>,
     video_size: vec2<f32>,
     fit_mode: u32,
-    _pad0: u32,
+    srgb_decode: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -73,6 +79,13 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
     return out;
 }
 
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let surf_aspect = vu.surface_size.x / max(vu.surface_size.y, 1.0);
@@ -103,9 +116,22 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     // fit_mode == 2u => Stretch (use raw uv directly)
 
-    return textureSample(video_tex, video_sampler, uv);
+    let sampled = textureSample(video_tex, video_sampler, uv);
+    if (vu.srgb_decode != 0u) {
+        return vec4<f32>(
+            srgb_to_linear_channel(sampled.r),
+            srgb_to_linear_channel(sampled.g),
+            srgb_to_linear_channel(sampled.b),
+            sampled.a
+        );
+    }
+    return sampled;
 }
 "#;
+
+/// Number of initial/dirty frames presented for static images so every swapchain flip-model
+/// backbuffer is populated before entering zero-draw idle mode.
+const STATIC_DIRTY_FRAMES: u8 = 3;
 
 struct SharedVideoStream {
     player: MfVideoPlayer,
@@ -113,7 +139,10 @@ struct SharedVideoStream {
     height: u32,
     texture: wgpu::Texture,
     texture_bind_group: wgpu::BindGroup,
+    dx12_fence: Option<ID3D12Fence>,
+    zero_copy_active: bool,
     has_frame: bool,
+    frame_generation: u64,
 }
 
 struct SharedImageTexture {
@@ -122,6 +151,15 @@ struct SharedImageTexture {
     _texture: wgpu::Texture,
     texture_bind_group: wgpu::BindGroup,
     accent_rgb: [u8; 3],
+}
+
+struct ScaledShaderTarget {
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
 }
 
 struct MonitorSurface {
@@ -134,6 +172,11 @@ struct MonitorSurface {
     shader_bind_group: wgpu::BindGroup,
     video_uniform_buffer: wgpu::Buffer,
     video_uniform_bind_group: wgpu::BindGroup,
+    last_video_uniforms: Option<VideoQuadUniforms>,
+    scaled_shader_target: Option<ScaledShaderTarget>,
+    active_shader_id: Option<&'static str>,
+    dirty_frames: u8,
+    last_video_generation: u64,
     source: WallpaperSource,
 }
 
@@ -148,12 +191,13 @@ pub struct WgpuShaderBackend {
     queue: wgpu::Queue,
     shader_bind_group_layout: wgpu::BindGroupLayout,
     shader_pipeline_layout: wgpu::PipelineLayout,
-    shader_pipelines: HashMap<(String, wgpu::TextureFormat), wgpu::RenderPipeline>,
+    shader_pipelines: HashMap<(&'static str, wgpu::TextureFormat), wgpu::RenderPipeline>,
     video_uniform_bgl: wgpu::BindGroupLayout,
     video_texture_bgl: wgpu::BindGroupLayout,
     video_pipeline_layout: wgpu::PipelineLayout,
     video_sampler: wgpu::Sampler,
     video_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    d3d11_video_device: Option<SharedD3d11VideoDevice>,
     videos: HashMap<String, SharedVideoStream>,
     images: HashMap<String, SharedImageTexture>,
     webview: WebView2Manager,
@@ -161,6 +205,7 @@ pub struct WgpuShaderBackend {
     reactive_input: ReactiveFrameInput,
     latest_video_accent: Option<[u8; 3]>,
     last_palette_sample: Instant,
+    shader_render_scale: f32,
     paused: bool,
     volume: f32,
     global_muted: bool,
@@ -308,6 +353,7 @@ impl WgpuShaderBackend {
             video_pipeline_layout,
             video_sampler,
             video_pipelines: HashMap::new(),
+            d3d11_video_device: None,
             videos: HashMap::new(),
             images: HashMap::new(),
             webview: WebView2Manager::start(),
@@ -315,6 +361,7 @@ impl WgpuShaderBackend {
             reactive_input: ReactiveFrameInput::default(),
             latest_video_accent: None,
             last_palette_sample: Instant::now() - Duration::from_secs(10),
+            shader_render_scale: 1.0,
             paused: false,
             volume: 0.5,
             global_muted: true,
@@ -343,6 +390,57 @@ impl WgpuShaderBackend {
 
     pub fn active_video_count(&self) -> usize {
         self.videos.len()
+    }
+
+    /// Whether any attached monitor renders an animated WGSL shader (needs cursor + FFT input).
+    pub fn has_shader_surface(&self) -> bool {
+        self.surfaces
+            .iter()
+            .any(|s| matches!(s.source, WallpaperSource::Shader { .. }))
+    }
+
+    /// Whether any attached monitor renders an unmuted audio-capable source (Video or Web).
+    pub fn has_unmuted_audio_surface(&self) -> bool {
+        self.surfaces.iter().any(|s| match &s.source {
+            WallpaperSource::Video { muted, .. } | WallpaperSource::Web { muted, .. } => !*muted,
+            WallpaperSource::Shader { .. } | WallpaperSource::Image { .. } => false,
+        })
+    }
+
+    /// Whether the daemon loop needs continuous frame-rate pacing (`Shader`, `Video`, or pending
+    /// dirty static `Image` draws). Returns `false` when all displays are settled static images
+    /// or native WebView2 surfaces so the daemon idles with near-zero CPU/GPU load.
+    pub fn needs_continuous_frame_pacing(&self) -> bool {
+        self.surfaces.iter().any(|s| match s.source {
+            WallpaperSource::Shader { .. } | WallpaperSource::Video { .. } => true,
+            WallpaperSource::Image { .. } => s.dirty_frames > 0,
+            WallpaperSource::Web { .. } => false,
+        })
+    }
+
+    /// Configure internal render scale (`0.25..=1.0`) for WGSL procedural shaders.
+    ///
+    /// Values `< 1.0` render shaders to a smaller offscreen texture and linearly upscale to
+    /// the swapchain, cutting fragment ALU & GPU power draw by `1 - scale^2` (e.g. `0.75` = 44%
+    /// fewer pixels, `0.5` = 75% fewer pixels).
+    pub fn set_shader_render_scale(&mut self, scale: f32) {
+        let clamped = scale.clamp(0.25, 1.0);
+        self.shader_render_scale = clamped;
+        if clamped >= 0.999 {
+            for ms in &mut self.surfaces {
+                ms.scaled_shader_target = None;
+            }
+        } else {
+            let formats: Vec<wgpu::TextureFormat> =
+                self.surfaces.iter().map(|s| s.config.format).collect();
+            for format in formats {
+                self.ensure_video_pipeline(format);
+            }
+        }
+    }
+
+    pub fn shader_render_scale(&self) -> f32 {
+        self.shader_render_scale
     }
 
     /// Update live audio FFT spectrum & cursor parallax inputs before rendering the next frame.
@@ -404,14 +502,14 @@ impl WgpuShaderBackend {
             .map(|s| s.config.format)
             .collect();
 
-        match source {
+        let resolved_shader_id = match source {
             WallpaperSource::Shader { id } => {
-                if find_builtin_shader(id).is_none() {
-                    return Err(RenderError::UnknownShader(id.clone()));
-                }
+                let builtin = find_builtin_shader(id)
+                    .ok_or_else(|| RenderError::UnknownShader(id.clone()))?;
                 for format in formats {
-                    self.ensure_shader_pipeline(id, format)?;
+                    self.ensure_shader_pipeline(builtin.id, format)?;
                 }
+                Some(builtin.id)
             }
             WallpaperSource::Video { path, muted, .. } => {
                 for format in formats {
@@ -419,17 +517,20 @@ impl WgpuShaderBackend {
                 }
                 let effective_muted = self.global_muted || *muted;
                 self.ensure_video_stream(path, effective_muted)?;
+                None
             }
             WallpaperSource::Web { url, .. } => {
                 let _ = normalize_web_wallpaper_url(url)?;
+                None
             }
             WallpaperSource::Image { path, .. } => {
                 for format in formats {
                     self.ensure_video_pipeline(format);
                 }
                 self.ensure_image_texture(path)?;
+                None
             }
-        }
+        };
 
         let paused = self.paused;
         for surface in &mut self.surfaces {
@@ -454,6 +555,10 @@ impl WgpuShaderBackend {
                     }
                 }
                 surface.source = source.clone();
+                surface.active_shader_id = resolved_shader_id;
+                surface.dirty_frames = STATIC_DIRTY_FRAMES;
+                surface.last_video_generation = 0;
+                surface.last_video_uniforms = None;
             }
         }
 
@@ -647,7 +752,8 @@ impl WgpuShaderBackend {
             surface_size: [config.width as f32, config.height as f32],
             video_size: [1920.0, 1080.0],
             fit_mode: 0,
-            _pad: [0; 3],
+            srgb_decode: 0,
+            _pad: [0; 2],
         };
         let video_uniform_buffer =
             self.device
@@ -675,6 +781,11 @@ impl WgpuShaderBackend {
             "configured wgpu monitor surface"
         );
 
+        let active_shader_id = match &source {
+            WallpaperSource::Shader { id } => find_builtin_shader(id).map(|b| b.id),
+            _ => None,
+        };
+
         self.surfaces.push(MonitorSurface {
             monitor_id: spec.monitor_id,
             hwnd_raw,
@@ -685,6 +796,11 @@ impl WgpuShaderBackend {
             shader_bind_group,
             video_uniform_buffer,
             video_uniform_bind_group,
+            last_video_uniforms: None,
+            scaled_shader_target: None,
+            active_shader_id,
+            dirty_frames: STATIC_DIRTY_FRAMES,
+            last_video_generation: 0,
             source,
         });
 
@@ -696,13 +812,13 @@ impl WgpuShaderBackend {
         shader_id: &str,
         format: wgpu::TextureFormat,
     ) -> Result<(), RenderError> {
-        let key = (shader_id.to_string(), format);
+        let builtin = find_builtin_shader(shader_id)
+            .ok_or_else(|| RenderError::UnknownShader(shader_id.to_string()))?;
+        let key = (builtin.id, format);
         if self.shader_pipelines.contains_key(&key) {
             return Ok(());
         }
 
-        let builtin = find_builtin_shader(shader_id)
-            .ok_or_else(|| RenderError::UnknownShader(shader_id.to_string()))?;
         let wgsl = full_wgsl_source(&builtin);
 
         let module = self
@@ -805,16 +921,32 @@ impl WgpuShaderBackend {
             return Ok(());
         }
 
-        let mut player = MfVideoPlayer::open(path, self.volume, muted)?;
+        if self.d3d11_video_device.is_none() {
+            let dx12_luid = query_dx12_adapter_luid(&self.device);
+            match SharedD3d11VideoDevice::for_adapter_luid(dx12_luid) {
+                Ok(dev) => self.d3d11_video_device = Some(dev),
+                Err(err) => {
+                    warn!(error = %err, "shared D3D11 video device init failed; player will create its own");
+                }
+            }
+        }
+
+        let mut player = MfVideoPlayer::open_with_device(
+            path,
+            self.volume,
+            muted,
+            self.d3d11_video_device.as_ref(),
+        )?;
         if self.paused {
             player.pause();
         }
-        let (texture, texture_bind_group) = create_video_texture_resources(
+        let (texture, texture_bind_group) = create_textured_quad_resources(
             &self.device,
             &self.video_texture_bgl,
             &self.video_sampler,
             1,
             1,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
         );
 
         self.videos.insert(
@@ -825,7 +957,10 @@ impl WgpuShaderBackend {
                 height: 1,
                 texture,
                 texture_bind_group,
+                dx12_fence: None,
+                zero_copy_active: false,
                 has_frame: false,
+                frame_generation: 0,
             },
         );
         Ok(())
@@ -843,20 +978,17 @@ impl WgpuShaderBackend {
         })?;
         let rgba = decoded.to_rgba8();
         let (width, height) = rgba.dimensions();
+        let rgba_raw = rgba.into_raw();
 
-        // Convert RGBA -> BGRA so we reuse our existing Bgra8UnormSrgb textured quad pipeline.
-        let mut bgra = rgba.into_raw();
-        for px in bgra.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
-
-        let accent_rgb = extract_dominant_accent_bgra(&bgra, width, height);
-        let (texture, texture_bind_group) = create_video_texture_resources(
+        // Upload RGBA8 directly as Rgba8UnormSrgb — zero CPU channel swizzling.
+        let accent_rgb = extract_dominant_accent_rgba(&rgba_raw, width, height);
+        let (texture, texture_bind_group) = create_textured_quad_resources(
             &self.device,
             &self.video_texture_bgl,
             &self.video_sampler,
             width,
             height,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
         );
 
         self.queue.write_texture(
@@ -866,7 +998,7 @@ impl WgpuShaderBackend {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &bgra,
+            &rgba_raw,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
@@ -924,50 +1056,141 @@ impl WgpuShaderBackend {
         let sample_palette = self.last_palette_sample.elapsed() >= Duration::from_millis(1500);
         let mut sampled_accent: Option<[u8; 3]> = None;
 
-        for (path, stream) in &mut self.videos {
-            match stream.player.poll_frame() {
-                Ok(Some((info, pixels))) => {
-                    if stream.width != info.width || stream.height != info.height {
-                        let (tex, bg) = create_video_texture_resources(
-                            device,
-                            bgl,
-                            sampler,
-                            info.width,
-                            info.height,
-                        );
-                        stream.texture = tex;
-                        stream.texture_bind_group = bg;
-                        stream.width = info.width;
-                        stream.height = info.height;
-                    }
+        let is_dx12 = self.adapter.get_info().backend == wgpu::Backend::Dx12;
 
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &stream.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
+        for (path, stream) in &mut self.videos {
+            // Fast path: zero-copy D3D11VA -> DX12 shared NT-handle texture + GPU fence wait.
+            if is_dx12 {
+                let want_palette = sample_palette && sampled_accent.is_none();
+                match stream.player.poll_frame_zero_copy(want_palette, |pixels, row_pitch| {
+                    sampled_accent = Some(extract_dominant_accent_bgra_strided(
                         pixels,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(info.width * 4),
-                            rows_per_image: Some(info.height),
-                        },
-                        wgpu::Extent3d {
-                            width: info.width,
-                            height: info.height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    if sample_palette && sampled_accent.is_none() {
-                        sampled_accent =
-                            Some(extract_dominant_accent_bgra(pixels, info.width, info.height));
+                        PALETTE_SAMPLE_WIDTH,
+                        PALETTE_SAMPLE_HEIGHT,
+                        row_pitch as usize,
+                    ));
+                }) {
+                    Ok(Some(zc)) => {
+                        let import_ok = if zc.handles_changed || !stream.zero_copy_active {
+                            match import_dx12_shared_video(
+                                device,
+                                bgl,
+                                sampler,
+                                zc.info.width,
+                                zc.info.height,
+                                zc.texture_nt_handle,
+                                zc.fence_nt_handle,
+                            ) {
+                                Ok((tex, bg, fence)) => {
+                                    stream.texture = tex;
+                                    stream.texture_bind_group = bg;
+                                    stream.dx12_fence = Some(fence);
+                                    stream.width = zc.info.width;
+                                    stream.height = zc.info.height;
+                                    stream.zero_copy_active = true;
+                                    info!(
+                                        path = %path,
+                                        width = zc.info.width,
+                                        height = zc.info.height,
+                                        "activated zero-copy D3D11VA -> DX12 video texture interop"
+                                    );
+                                    true
+                                }
+                                Err(reason) => {
+                                    warn!(
+                                        path = %path,
+                                        reason = %reason,
+                                        "DX12 shared handle import failed; falling back to double-buffered staging"
+                                    );
+                                    stream.player.disable_zero_copy();
+                                    stream.dx12_fence = None;
+                                    stream.zero_copy_active = false;
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+
+                        if import_ok {
+                            if let Some(fence) = &stream.dx12_fence {
+                                dx12_queue_wait_fence(device, fence, zc.fence_value);
+                            }
+                            stream.has_frame = true;
+                            stream.frame_generation = stream.frame_generation.wrapping_add(1).max(1);
+                            decoded += 1;
+                            continue;
+                        }
                     }
+                    Ok(None) => continue,
+                    Err(err) => {
+                        debug!(
+                            path = %path,
+                            error = %err,
+                            "zero-copy video tick unavailable; using double-buffered staging fallback"
+                        );
+                        stream.player.disable_zero_copy();
+                        stream.dx12_fence = None;
+                        stream.zero_copy_active = false;
+                    }
+                }
+            }
+
+            // Fallback path: double-buffered D3D11 staging upload directly from mapped RowPitch.
+            let mut stream_updated = false;
+            let res = stream.player.poll_frame_mapped(|info, pixels, row_pitch| {
+                if stream.width != info.width || stream.height != info.height {
+                    let (tex, bg) = create_textured_quad_resources(
+                        device,
+                        bgl,
+                        sampler,
+                        info.width,
+                        info.height,
+                        wgpu::TextureFormat::Bgra8UnormSrgb,
+                    );
+                    stream.texture = tex;
+                    stream.texture_bind_group = bg;
+                    stream.width = info.width;
+                    stream.height = info.height;
+                }
+
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &stream.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row_pitch),
+                        rows_per_image: Some(info.height),
+                    },
+                    wgpu::Extent3d {
+                        width: info.width,
+                        height: info.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                if sample_palette && sampled_accent.is_none() {
+                    sampled_accent = Some(extract_dominant_accent_bgra_strided(
+                        pixels,
+                        info.width,
+                        info.height,
+                        row_pitch as usize,
+                    ));
+                }
+                stream_updated = true;
+            });
+
+            match res {
+                Ok(true) if stream_updated => {
                     stream.has_frame = true;
+                    stream.frame_generation = stream.frame_generation.wrapping_add(1).max(1);
                     decoded += 1;
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(err) => {
                     warn!(path = %path, error = %err, "video playback error");
                 }
@@ -1029,6 +1252,8 @@ impl RenderBackend for WgpuShaderBackend {
                 ms.config.width = width;
                 ms.config.height = height;
                 ms.surface.configure(&self.device, &ms.config);
+                ms.dirty_frames = STATIC_DIRTY_FRAMES;
+                ms.last_video_uniforms = None;
                 if matches!(ms.source, WallpaperSource::Web { .. }) {
                     self.webview.resize(monitor_id, width, height);
                 }
@@ -1075,26 +1300,41 @@ impl RenderBackend for WgpuShaderBackend {
         }
 
         let video_frames_decoded = self.poll_video_streams();
-        let mut presented = 0usize;
+        let mut web_presented = 0usize;
         let reactive = self.reactive_input;
         let packed_bands = reactive.pack_bands();
 
-        for ms in &mut self.surfaces {
-            // Monitors showing Edge WebView2 render natively via DirectComposition inside the HWND.
-            if matches!(ms.source, WallpaperSource::Web { .. }) {
-                presented += 1;
+        // Phase 1: Acquire swapchain textures ONLY for surfaces that actually need a redraw.
+        let mut acquired: Vec<(usize, wgpu::SurfaceTexture)> =
+            Vec::with_capacity(self.surfaces.len());
+
+        for (idx, ms) in self.surfaces.iter_mut().enumerate() {
+            let needs_draw = match &ms.source {
+                WallpaperSource::Web { .. } => {
+                    // Edge WebView2 renders natively via DirectComposition inside the HWND.
+                    web_presented += 1;
+                    false
+                }
+                WallpaperSource::Shader { .. } => true,
+                WallpaperSource::Image { .. } => ms.dirty_frames > 0,
+                WallpaperSource::Video { path, .. } => self.videos.get(path).is_some_and(|s| {
+                    ms.dirty_frames > 0 || (s.has_frame && s.frame_generation != ms.last_video_generation)
+                }),
+            };
+
+            if !needs_draw {
                 continue;
             }
 
-            let frame = match ms.surface.get_current_texture() {
-                Ok(frame) => frame,
+            match ms.surface.get_current_texture() {
+                Ok(frame) => acquired.push((idx, frame)),
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                     ms.surface.configure(&self.device, &ms.config);
-                    continue;
+                    ms.dirty_frames = STATIC_DIRTY_FRAMES;
+                    ms.last_video_uniforms = None;
                 }
                 Err(wgpu::SurfaceError::Timeout) => {
                     warn!(monitor = %ms.monitor_id, "surface frame acquisition timed out");
-                    continue;
                 }
                 Err(err) => {
                     return Err(RenderError::SurfaceAcquire {
@@ -1102,22 +1342,72 @@ impl RenderBackend for WgpuShaderBackend {
                         reason: err.to_string(),
                     });
                 }
-            };
+            }
+        }
 
+        if acquired.is_empty() {
+            return Ok(FrameMetrics {
+                surfaces_presented: web_presented,
+                video_frames_decoded,
+                skipped_paused: false,
+            });
+        }
+
+        let use_scaled_shaders = self.shader_render_scale < 0.999;
+        if use_scaled_shaders {
+            let mut needed_formats = Vec::new();
+            for (idx, _) in &acquired {
+                let ms = &self.surfaces[*idx];
+                if matches!(ms.source, WallpaperSource::Shader { .. }) {
+                    needed_formats.push(ms.config.format);
+                }
+            }
+            for fmt in needed_formats {
+                self.ensure_video_pipeline(fmt);
+            }
+        }
+
+        // Phase 2: Batch every dirty monitor's render pass into a SINGLE CommandEncoder & submit.
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vesper-frame-encoder"),
+            });
+
+        for (idx, frame) in &acquired {
+            let ms = &mut self.surfaces[*idx];
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
 
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("vesper-frame-encoder"),
-                });
-
             match &ms.source {
-                WallpaperSource::Shader { id } => {
+                WallpaperSource::Shader { .. } => {
+                    let (target_w, target_h) = if use_scaled_shaders {
+                        let sw = ((ms.config.width as f32 * self.shader_render_scale).round() as u32)
+                            .clamp(16, ms.config.width.max(16));
+                        let sh = ((ms.config.height as f32 * self.shader_render_scale).round() as u32)
+                            .clamp(16, ms.config.height.max(16));
+                        let need_alloc = ms.scaled_shader_target.as_ref().is_none_or(|t| {
+                            t.width != sw || t.height != sh || t.format != ms.config.format
+                        });
+                        if need_alloc {
+                            ms.scaled_shader_target = Some(create_scaled_shader_target(
+                                &self.device,
+                                &self.video_texture_bgl,
+                                &self.video_sampler,
+                                sw,
+                                sh,
+                                ms.config.format,
+                            ));
+                        }
+                        (sw, sh)
+                    } else {
+                        ms.scaled_shader_target = None;
+                        (ms.config.width, ms.config.height)
+                    };
+
                     let uniforms = ShaderUniforms {
-                        resolution: [ms.config.width as f32, ms.config.height as f32],
+                        resolution: [target_w as f32, target_h as f32],
                         time: elapsed_secs,
                         delta_time: delta_secs,
                         cursor: reactive.cursor_norm,
@@ -1132,25 +1422,101 @@ impl RenderBackend for WgpuShaderBackend {
                     self.queue
                         .write_buffer(&ms.shader_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-                    if let Some(pipeline) = self.shader_pipelines.get(&(id.clone(), ms.config.format))
-                    {
-                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("vesper-shader-pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &view,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                        });
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &ms.shader_bind_group, &[]);
-                        pass.draw(0..3, 0..1);
+                    if let Some(shader_id) = ms.active_shader_id {
+                        if let Some(pipeline) =
+                            self.shader_pipelines.get(&(shader_id, ms.config.format))
+                        {
+                            if let Some(scaled) = &ms.scaled_shader_target {
+                                // Pass 1: shade at reduced internal resolution
+                                {
+                                    let mut pass =
+                                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                            label: Some("vesper-shader-scaled-pass"),
+                                            color_attachments: &[Some(
+                                                wgpu::RenderPassColorAttachment {
+                                                    view: &scaled.view,
+                                                    resolve_target: None,
+                                                    ops: wgpu::Operations {
+                                                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                                        store: wgpu::StoreOp::Store,
+                                                    },
+                                                },
+                                            )],
+                                            depth_stencil_attachment: None,
+                                            timestamp_writes: None,
+                                            occlusion_query_set: None,
+                                        });
+                                    pass.set_pipeline(pipeline);
+                                    pass.set_bind_group(0, &ms.shader_bind_group, &[]);
+                                    pass.draw(0..3, 0..1);
+                                }
+                                // Pass 2: linear upscale onto full swapchain
+                                if let Some(upscale_pipe) =
+                                    self.video_pipelines.get(&ms.config.format)
+                                {
+                                    let upscale_uniforms = VideoQuadUniforms {
+                                        surface_size: [
+                                            ms.config.width as f32,
+                                            ms.config.height as f32,
+                                        ],
+                                        video_size: [scaled.width as f32, scaled.height as f32],
+                                        fit_mode: 2, // Stretch 1:1
+                                        srgb_decode: 0,
+                                        _pad: [0; 2],
+                                    };
+                                    if ms.last_video_uniforms != Some(upscale_uniforms) {
+                                        self.queue.write_buffer(
+                                            &ms.video_uniform_buffer,
+                                            0,
+                                            bytemuck::bytes_of(&upscale_uniforms),
+                                        );
+                                        ms.last_video_uniforms = Some(upscale_uniforms);
+                                    }
+                                    let mut pass =
+                                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                            label: Some("vesper-shader-upscale-pass"),
+                                            color_attachments: &[Some(
+                                                wgpu::RenderPassColorAttachment {
+                                                    view: &view,
+                                                    resolve_target: None,
+                                                    ops: wgpu::Operations {
+                                                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                                        store: wgpu::StoreOp::Store,
+                                                    },
+                                                },
+                                            )],
+                                            depth_stencil_attachment: None,
+                                            timestamp_writes: None,
+                                            occlusion_query_set: None,
+                                        });
+                                    pass.set_pipeline(upscale_pipe);
+                                    pass.set_bind_group(0, &ms.video_uniform_bind_group, &[]);
+                                    pass.set_bind_group(1, &scaled.bind_group, &[]);
+                                    pass.draw(0..3, 0..1);
+                                }
+                            } else {
+                                let mut pass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("vesper-shader-pass"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: &view,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                    });
+                                pass.set_pipeline(pipeline);
+                                pass.set_bind_group(0, &ms.shader_bind_group, &[]);
+                                pass.draw(0..3, 0..1);
+                            }
+                        }
                     }
                 }
                 WallpaperSource::Video { path, fit, .. } => {
@@ -1167,13 +1533,17 @@ impl RenderBackend for WgpuShaderBackend {
                             surface_size: [ms.config.width as f32, ms.config.height as f32],
                             video_size: [stream.width as f32, stream.height as f32],
                             fit_mode,
-                            _pad: [0; 3],
+                            srgb_decode: u32::from(stream.zero_copy_active),
+                            _pad: [0; 2],
                         };
-                        self.queue.write_buffer(
-                            &ms.video_uniform_buffer,
-                            0,
-                            bytemuck::bytes_of(&uniforms),
-                        );
+                        if ms.last_video_uniforms != Some(uniforms) {
+                            self.queue.write_buffer(
+                                &ms.video_uniform_buffer,
+                                0,
+                                bytemuck::bytes_of(&uniforms),
+                            );
+                            ms.last_video_uniforms = Some(uniforms);
+                        }
 
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("vesper-video-pass"),
@@ -1193,6 +1563,9 @@ impl RenderBackend for WgpuShaderBackend {
                         pass.set_bind_group(0, &ms.video_uniform_bind_group, &[]);
                         pass.set_bind_group(1, &stream.texture_bind_group, &[]);
                         pass.draw(0..3, 0..1);
+
+                        ms.last_video_generation = stream.frame_generation;
+                        ms.dirty_frames = ms.dirty_frames.saturating_sub(1);
                     }
                 }
                 WallpaperSource::Image { path, fit } => {
@@ -1209,13 +1582,17 @@ impl RenderBackend for WgpuShaderBackend {
                             surface_size: [ms.config.width as f32, ms.config.height as f32],
                             video_size: [img.width as f32, img.height as f32],
                             fit_mode,
-                            _pad: [0; 3],
+                            srgb_decode: 0,
+                            _pad: [0; 2],
                         };
-                        self.queue.write_buffer(
-                            &ms.video_uniform_buffer,
-                            0,
-                            bytemuck::bytes_of(&uniforms),
-                        );
+                        if ms.last_video_uniforms != Some(uniforms) {
+                            self.queue.write_buffer(
+                                &ms.video_uniform_buffer,
+                                0,
+                                bytemuck::bytes_of(&uniforms),
+                            );
+                            ms.last_video_uniforms = Some(uniforms);
+                        }
 
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("vesper-image-pass"),
@@ -1235,33 +1612,136 @@ impl RenderBackend for WgpuShaderBackend {
                         pass.set_bind_group(0, &ms.video_uniform_bind_group, &[]);
                         pass.set_bind_group(1, &img.texture_bind_group, &[]);
                         pass.draw(0..3, 0..1);
+
+                        ms.dirty_frames = ms.dirty_frames.saturating_sub(1);
                     }
                 }
                 WallpaperSource::Web { .. } => {}
             }
+        }
 
-            self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        // Phase 3: Present all acquired swapchains after the batched GPU submission.
+        let drawn = acquired.len();
+        for (_, frame) in acquired {
             frame.present();
-            presented += 1;
         }
 
         Ok(FrameMetrics {
-            surfaces_presented: presented,
+            surfaces_presented: drawn + web_presented,
             video_frames_decoded,
             skipped_paused: false,
         })
     }
 }
 
-fn create_video_texture_resources(
+fn query_dx12_adapter_luid(device: &wgpu::Device) -> Option<(u32, i32)> {
+    unsafe {
+        device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
+            hal_dev.map(|d| {
+                let luid = d.raw_device().GetAdapterLuid();
+                (luid.LowPart, luid.HighPart)
+            })
+        })
+    }
+}
+
+fn import_dx12_shared_video(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
     width: u32,
     height: u32,
-) -> (wgpu::Texture, wgpu::BindGroup) {
+    texture_nt_handle: isize,
+    fence_nt_handle: isize,
+) -> Result<(wgpu::Texture, wgpu::BindGroup, ID3D12Fence), String> {
+    let extent = wgpu::Extent3d {
+        width: width.max(1),
+        height: height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let (hal_tex, dx12_fence) = unsafe {
+        device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
+            let Some(dev) = hal_dev else {
+                return Err("wgpu device is not running on DX12".to_string());
+            };
+            let raw_dev = dev.raw_device();
+
+            let mut res_opt: Option<ID3D12Resource> = None;
+            raw_dev
+                .OpenSharedHandle(Dx12Handle(texture_nt_handle as *mut _), &mut res_opt)
+                .map_err(|e| format!("ID3D12Device::OpenSharedHandle(texture) failed: {e}"))?;
+            let resource = res_opt.ok_or("OpenSharedHandle(texture) returned null")?;
+
+            let mut fence_opt: Option<ID3D12Fence> = None;
+            raw_dev
+                .OpenSharedHandle(Dx12Handle(fence_nt_handle as *mut _), &mut fence_opt)
+                .map_err(|e| format!("ID3D12Device::OpenSharedHandle(fence) failed: {e}"))?;
+            let fence = fence_opt.ok_or("OpenSharedHandle(fence) returned null")?;
+
+            let hal_tex = wgpu::hal::dx12::Device::texture_from_raw(
+                resource,
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureDimension::D2,
+                extent,
+                1,
+                1,
+            );
+            Ok((hal_tex, fence))
+        })
+    }?;
+
+    let desc = wgpu::TextureDescriptor {
+        label: Some("vesper-video-shared-dx12"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    };
+    let texture = unsafe { device.create_texture_from_hal::<wgpu::hal::api::Dx12>(hal_tex, &desc) };
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vesper-video-shared-dx12-bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+
+    Ok((texture, bind_group, dx12_fence))
+}
+
+fn dx12_queue_wait_fence(device: &wgpu::Device, fence: &ID3D12Fence, value: u64) {
+    unsafe {
+        device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
+            if let Some(dev) = hal_dev {
+                let _ = dev.raw_queue().Wait(fence, value);
+            }
+        });
+    }
+}
+
+fn create_scaled_shader_target(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> ScaledShaderTarget {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("vesper-video-frame-texture"),
+        label: Some("vesper-scaled-shader-target"),
         size: wgpu::Extent3d {
             width: width.max(1),
             height: height.max(1),
@@ -1270,7 +1750,54 @@ fn create_video_texture_resources(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vesper-scaled-shader-bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    ScaledShaderTarget {
+        width,
+        height,
+        format,
+        _texture: texture,
+        view,
+        bind_group,
+    }
+}
+
+fn create_textured_quad_resources(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vesper-quad-texture"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });

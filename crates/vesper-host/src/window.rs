@@ -242,7 +242,7 @@ impl DesktopHost {
             register_coordinator_notifications(coordinator_hwnd);
         let monitors = enumerate_monitors()?;
 
-        match resolve_desktop_attachment() {
+        match resolve_desktop_attachment_with_startup_retry(10, std::time::Duration::from_millis(350)) {
             Ok((attachment, report)) => {
                 let mut windows = Vec::with_capacity(monitors.len());
                 for monitor in &monitors {
@@ -449,6 +449,39 @@ impl Drop for DesktopHost {
             refresh_desktop_background(attachment.as_ref());
         }
     }
+}
+
+fn resolve_desktop_attachment_with_startup_retry(
+    max_attempts: usize,
+    retry_delay: std::time::Duration,
+) -> Result<(DesktopAttachment, DesktopProbeReport), HostError> {
+    let attempts = max_attempts.max(1);
+    let mut last_err = None;
+    for attempt in 1..=attempts {
+        match resolve_desktop_attachment() {
+            Ok(res) => {
+                if attempt > 1 {
+                    info!(attempt, "desktop shell became ready after startup retry");
+                }
+                return Ok(res);
+            }
+            Err(err) => {
+                if attempt < attempts {
+                    debug!(
+                        attempt,
+                        max_attempts = attempts,
+                        error = %err,
+                        "desktop shell not ready yet; retrying attachment"
+                    );
+                    std::thread::sleep(retry_delay);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| HostError::UnsupportedTopology {
+        reason: "desktop shell topology could not be validated".into(),
+    }))
 }
 
 fn register_coordinator_notifications(hwnd: HWND) -> (bool, Option<HPOWERNOTIFY>) {

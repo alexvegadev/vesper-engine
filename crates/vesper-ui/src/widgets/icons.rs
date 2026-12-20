@@ -1,9 +1,11 @@
+use std::cell::Cell;
+
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
-/// Crisp, DPI-independent vector icons rendered directly on the GPU via `iced::widget::canvas`.
-/// Eliminates all missing/garbled Unicode fallback glyphs across Windows fonts.
+/// Crisp, DPI-independent vector icons rendered directly on the GPU via `iced::widget::canvas`
+/// with per-widget `canvas::Cache` persistence (zero per-frame CPU Lyon tessellation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
     Grid,
@@ -45,12 +47,26 @@ struct VectorIcon {
     color: IconColor,
 }
 
+#[derive(Default)]
+struct IconCacheState {
+    cache: canvas::Cache,
+    last_key: Cell<Option<(IconKind, u32)>>,
+}
+
+fn pack_color_rgba8(c: Color) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
 impl<Message> canvas::Program<Message> for VectorIcon {
-    type State = ();
+    type State = IconCacheState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
@@ -66,38 +82,45 @@ impl<Message> canvas::Program<Message> for VectorIcon {
             IconColor::Custom(c) => c,
         };
 
-        let mut frame = Frame::new(renderer, bounds.size());
-        let s = bounds.width.min(bounds.height);
-        let sw = (s * 0.115).clamp(1.2, 2.0);
-        let stroke = Stroke::default()
-            .with_width(sw)
-            .with_color(color)
-            .with_line_cap(LineCap::Round)
-            .with_line_join(LineJoin::Round);
-
-        match self.kind {
-            IconKind::Grid => draw_grid(&mut frame, s, stroke),
-            IconKind::StarOutline => draw_star(&mut frame, s, color, stroke, false),
-            IconKind::StarFilled => draw_star(&mut frame, s, color, stroke, true),
-            IconKind::Compass => draw_compass(&mut frame, s, color, stroke),
-            IconKind::Monitor => draw_monitor(&mut frame, s, stroke),
-            IconKind::Sliders => draw_sliders(&mut frame, s, color, stroke),
-            IconKind::Play => draw_play(&mut frame, s, color),
-            IconKind::Image => draw_image(&mut frame, s, color, stroke),
-            IconKind::Check => draw_check(&mut frame, s, stroke),
-            IconKind::ChevronLeft => draw_chevron(&mut frame, s, stroke, true),
-            IconKind::ChevronRight => draw_chevron(&mut frame, s, stroke, false),
-            IconKind::Minimize => draw_minimize(&mut frame, s, stroke),
-            IconKind::Maximize => draw_maximize(&mut frame, s, stroke),
-            IconKind::Restore => draw_restore(&mut frame, s, stroke),
-            IconKind::Close => draw_close(&mut frame, s, stroke),
-            IconKind::Dot => {
-                let c = Path::circle(Point::new(s * 0.5, s * 0.5), s * 0.38);
-                frame.fill(&c, color);
-            }
+        let key = (self.kind, pack_color_rgba8(color));
+        if state.last_key.get() != Some(key) {
+            state.cache.clear();
+            state.last_key.set(Some(key));
         }
 
-        vec![frame.into_geometry()]
+        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+            let s = frame.width().min(frame.height());
+            let sw = (s * 0.115).clamp(1.2, 2.0);
+            let stroke = Stroke::default()
+                .with_width(sw)
+                .with_color(color)
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round);
+
+            match self.kind {
+                IconKind::Grid => draw_grid(frame, s, stroke),
+                IconKind::StarOutline => draw_star(frame, s, color, stroke, false),
+                IconKind::StarFilled => draw_star(frame, s, color, stroke, true),
+                IconKind::Compass => draw_compass(frame, s, color, stroke),
+                IconKind::Monitor => draw_monitor(frame, s, stroke),
+                IconKind::Sliders => draw_sliders(frame, s, color, stroke),
+                IconKind::Play => draw_play(frame, s, color),
+                IconKind::Image => draw_image(frame, s, color, stroke),
+                IconKind::Check => draw_check(frame, s, stroke),
+                IconKind::ChevronLeft => draw_chevron(frame, s, stroke, true),
+                IconKind::ChevronRight => draw_chevron(frame, s, stroke, false),
+                IconKind::Minimize => draw_minimize(frame, s, stroke),
+                IconKind::Maximize => draw_maximize(frame, s, stroke),
+                IconKind::Restore => draw_restore(frame, s, stroke),
+                IconKind::Close => draw_close(frame, s, stroke),
+                IconKind::Dot => {
+                    let c = Path::circle(Point::new(s * 0.5, s * 0.5), s * 0.38);
+                    frame.fill(&c, color);
+                }
+            }
+        });
+
+        vec![geom]
     }
 }
 

@@ -1,12 +1,20 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
+use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use tracing::debug;
 use vesper_catalog::CatalogClient;
 
-/// Target thumbnail dimensions for 16:9 gallery cards (440×248 ≈ 436 KB RGBA).
+/// Target thumbnail dimensions for 16:9 gallery cards (440×248 ≈ 436 KB RGBA in memory,
+/// ~18 KB as a cached resized JPEG on disk).
 pub const THUMB_WIDTH: u32 = 440;
 pub const THUMB_HEIGHT: u32 = 248;
+
+/// Maximum on-disk thumbnail cache size (48 MiB) before pruning oldest entries.
+const MAX_DISK_CACHE_BYTES: u64 = 48 * 1024 * 1024;
+static WRITES_SINCE_PRUNE: AtomicUsize = AtomicUsize::new(0);
 
 /// Decoded RGBA pixel buffer ready to turn into an `iced::widget::image::Handle`.
 #[derive(Debug, Clone)]
@@ -37,7 +45,7 @@ fn sanitize_cache_key(key: &str) -> String {
     }
 }
 
-/// Fetch a remote preview URL (with local disk cache) and decode/resize to 16:9 RGBA on a
+/// Fetch a remote preview URL (with pre-resized JPEG disk cache) and decode to 16:9 RGBA on a
 /// blocking worker thread so the UI thread stays at 60 FPS.
 pub async fn fetch_remote_thumbnail(
     client: CatalogClient,
@@ -48,10 +56,14 @@ pub async fn fetch_remote_thumbnail(
         return None;
     }
 
-    let cache_path = thumb_cache_dir().map(|dir| dir.join(format!("{}.img", sanitize_cache_key(&cache_key))));
+    let safe_key = sanitize_cache_key(&cache_key);
+    let cache_dir = thumb_cache_dir();
+    let resized_path = cache_dir
+        .as_ref()
+        .map(|dir| dir.join(format!("{safe_key}.jpg")));
 
-    // 1. Try disk cache first
-    if let Some(ref path) = cache_path {
+    // 1. Try pre-resized JPEG disk cache first (~10-30x faster decode than full UHD originals).
+    if let Some(ref path) = resized_path {
         if let Ok(bytes) = tokio::fs::read(path).await {
             if let Some(decoded) = decode_and_resize_async(bytes).await {
                 return Some(decoded);
@@ -69,15 +81,29 @@ pub async fn fetch_remote_thumbnail(
         }
     };
 
-    // 3. Persist raw compressed bytes to local disk cache (best-effort)
-    if let Some(path) = cache_path {
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
+    // 3. Decode, resize to 440×248, and persist the compact resized JPEG to disk on worker thread.
+    let persist_path = resized_path;
+    let prune_dir = cache_dir;
+    tokio::task::spawn_blocking(move || {
+        let decoded = decode_and_resize_rgba(&bytes, THUMB_WIDTH, THUMB_HEIGHT)?;
+        if let Some(path) = persist_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Some(jpeg) = encode_resized_jpeg(&decoded) {
+                let _ = std::fs::write(&path, jpeg);
+                if WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) % 32 == 31 {
+                    if let Some(dir) = prune_dir {
+                        prune_disk_cache(&dir, MAX_DISK_CACHE_BYTES);
+                    }
+                }
+            }
         }
-        let _ = tokio::fs::write(&path, &bytes).await;
-    }
-
-    decode_and_resize_async(bytes).await
+        Some(decoded)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Load a local image file (or package `preview.jpg`) asynchronously and resize to 16:9 RGBA.
@@ -95,13 +121,62 @@ async fn decode_and_resize_async(bytes: Vec<u8>) -> Option<DecodedThumb> {
 
 pub fn decode_and_resize_rgba(bytes: &[u8], target_w: u32, target_h: u32) -> Option<DecodedThumb> {
     let img = image::load_from_memory(bytes).ok()?;
-    let resized = img.resize_to_fill(target_w, target_h, FilterType::Triangle);
-    let rgba = resized.to_rgba8();
+    let rgba = if img.width() == target_w && img.height() == target_h {
+        img.to_rgba8()
+    } else {
+        img.resize_to_fill(target_w, target_h, FilterType::Triangle)
+            .to_rgba8()
+    };
     Some(DecodedThumb {
         width: rgba.width(),
         height: rgba.height(),
         rgba: rgba.into_raw(),
     })
+}
+
+fn encode_resized_jpeg(thumb: &DecodedThumb) -> Option<Vec<u8>> {
+    // Convert RGBA -> RGB for compact JPEG storage (~15-25 KB per 440×248 card).
+    let mut rgb = Vec::with_capacity((thumb.width * thumb.height * 3) as usize);
+    for px in thumb.rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    let mut out = Vec::with_capacity(24 * 1024);
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, 82);
+    encoder
+        .encode(&rgb, thumb.width, thumb.height, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(out)
+}
+
+fn prune_disk_cache(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total = total.saturating_add(len);
+                files.push((path, len, mtime));
+            }
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 #[cfg(test)]

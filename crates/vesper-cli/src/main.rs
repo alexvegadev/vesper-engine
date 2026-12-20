@@ -10,7 +10,10 @@ use vesper_catalog::{
     default_packages_dir, default_update_staging_dir, load_package_dir, pack_vesper_archive,
     scan_packages_dir, unpack_vesper_archive,
 };
-use vesper_host::{enable_per_monitor_v2_dpi, enumerate_monitors, probe_desktop_topology};
+use vesper_host::{
+    enable_per_monitor_v2_dpi, enumerate_monitors, probe_desktop_topology, query_startup_status,
+    set_startup_enabled,
+};
 use vesper_protocol::{
     BatteryPolicy, DEFAULT_PIPE_NAME, MonitorId, PauseReason, Request, RequestEnvelope, Response,
     ResponseEnvelope, TargetMonitor, VideoFit, decode_line, encode_line, pipe_path,
@@ -177,6 +180,11 @@ enum Command {
         /// `true` to enable DWM accent sync, `false` to disable and restore original accent.
         enabled: bool,
     },
+    /// Inspect or configure starting `vesper-daemon` automatically at Windows logon.
+    Startup {
+        #[command(subcommand)]
+        action: StartupSubcommand,
+    },
     /// Cleanly stop the running `vesper-daemon` and restore the native wallpaper.
     Shutdown,
     /// Inspect local Windows build, Explorer Progman/WorkerW hierarchy, and monitors (no daemon required).
@@ -255,6 +263,16 @@ enum CatalogSubcommand {
         #[arg(long)]
         apply_first: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum StartupSubcommand {
+    /// Inspect current Windows logon startup registration and Task Manager approval state.
+    Status,
+    /// Register `vesper-daemon.exe` to start automatically at Windows logon.
+    Enable,
+    /// Remove Vesper Engine from Windows logon startup.
+    Disable,
 }
 
 #[derive(Debug, Subcommand)]
@@ -428,6 +446,9 @@ async fn main() -> Result<()> {
     if let Command::Package { action } = cli.command {
         return run_package_command(&cli.pipe, cli.json, action).await;
     }
+    if let Command::Startup { action } = cli.command {
+        return run_startup_command(&cli.pipe, cli.json, action).await;
+    }
 
     let request = match cli.command {
         Command::Status => Request::Status,
@@ -500,6 +521,7 @@ async fn main() -> Result<()> {
         Command::Probe { .. }
         | Command::Catalog { .. }
         | Command::Package { .. }
+        | Command::Startup { .. }
         | Command::Update { .. } => unreachable!(),
     };
 
@@ -583,6 +605,17 @@ async fn main() -> Result<()> {
                 s.watcher.policy.pause_on_fullscreen,
                 s.watcher.policy.pause_on_session_lock,
                 s.watcher.policy.battery_policy
+            );
+            println!(
+                "  Startup    : enabled={} matches_exe={} disabled_by_windows={} | hotkey={}",
+                s.startup.enabled,
+                s.startup.matches_current_exe,
+                s.startup.disabled_by_windows,
+                if s.hotkey_label.is_empty() {
+                    "n/a"
+                } else {
+                    s.hotkey_label.as_str()
+                }
             );
             println!("  Monitors   : {}", s.monitors.len());
             for m in &s.monitors {
@@ -778,6 +811,53 @@ async fn run_package_command(pipe: &str, json: bool, action: PackageSubcommand) 
                 installed.manifest.id,
                 installed.root_dir.display()
             );
+        }
+    }
+    Ok(())
+}
+
+async fn run_startup_command(pipe: &str, json: bool, action: StartupSubcommand) -> Result<()> {
+    let status = match action {
+        StartupSubcommand::Status => query_startup_status(),
+        StartupSubcommand::Enable => {
+            // Prefer updating through the live daemon so its tray checkmark updates immediately.
+            match send_request(pipe, Request::SetStartup { enabled: true }).await {
+                Ok(env) => match env.response {
+                    Response::Ack { .. } => query_startup_status(),
+                    Response::Error { code, message } => bail!("{code}: {message}"),
+                    _ => query_startup_status(),
+                },
+                Err(_) => set_startup_enabled(true)?,
+            }
+        }
+        StartupSubcommand::Disable => {
+            match send_request(pipe, Request::SetStartup { enabled: false }).await {
+                Ok(env) => match env.response {
+                    Response::Ack { .. } => query_startup_status(),
+                    Response::Error { code, message } => bail!("{code}: {message}"),
+                    _ => query_startup_status(),
+                },
+                Err(_) => set_startup_enabled(false)?,
+            }
+        }
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        println!(
+            "Windows Startup : {}",
+            if status.disabled_by_windows {
+                "DISABLED IN TASK MANAGER (run `vesper-cli startup enable` to re-enable)"
+            } else if status.enabled {
+                "ENABLED"
+            } else {
+                "DISABLED"
+            }
+        );
+        if let Some(cmd) = &status.registered_command {
+            println!("Command         : {cmd}");
+            println!("Matches Binary  : {}", status.matches_current_exe);
         }
     }
     Ok(())

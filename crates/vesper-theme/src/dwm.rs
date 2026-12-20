@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
@@ -10,6 +12,13 @@ use windows::core::{PCWSTR, w};
 const DWM_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\DWM");
 const VAL_ACCENT_COLOR: PCWSTR = w!("AccentColor");
 const VAL_COLORIZATION_COLOR: PCWSTR = w!("ColorizationColor");
+
+/// Minimum squared RGB distance before broadcasting a Windows-wide `WM_SETTINGCHANGE`
+/// (`ImmersiveColorSet`), avoiding Explorer/Taskbar repaint storms on tiny video color drift.
+const MIN_DWM_RGB_DIST_SQ: i32 = 400; // ~20 units Euclidean distance
+
+/// Minimum interval between consecutive automatic DWM accent broadcasts.
+const MIN_DWM_SYNC_COOLDOWN: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy)]
 struct DwmBackup {
@@ -24,6 +33,7 @@ pub struct DwmThemeSync {
     enabled: bool,
     backup: Option<DwmBackup>,
     last_synced_rgb: Option<[u8; 3]>,
+    last_sync_at: Option<Instant>,
 }
 
 impl DwmThemeSync {
@@ -32,6 +42,7 @@ impl DwmThemeSync {
             enabled,
             backup: None,
             last_synced_rgb: None,
+            last_sync_at: None,
         }
     }
 
@@ -61,8 +72,10 @@ impl DwmThemeSync {
         if !self.enabled {
             return false;
         }
-        if self.last_synced_rgb == Some(rgb) {
-            return true;
+        if let Some(prev) = self.last_synced_rgb {
+            if !should_resync_accent(prev, rgb, self.last_sync_at, Instant::now()) {
+                return true;
+            }
         }
 
         if self.backup.is_none() {
@@ -77,6 +90,7 @@ impl DwmThemeSync {
         match write_dwm_colors(Some(abgr), Some(argb)) {
             Ok(()) => {
                 self.last_synced_rgb = Some(rgb);
+                self.last_sync_at = Some(Instant::now());
                 notify_immersive_color_change();
                 info!(
                     hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
@@ -102,7 +116,32 @@ impl DwmThemeSync {
             }
         }
         self.last_synced_rgb = None;
+        self.last_sync_at = None;
     }
+}
+
+fn rgb_distance_sq(a: [u8; 3], b: [u8; 3]) -> i32 {
+    let dr = a[0] as i32 - b[0] as i32;
+    let dg = a[1] as i32 - b[1] as i32;
+    let db = a[2] as i32 - b[2] as i32;
+    dr * dr + dg * dg + db * db
+}
+
+fn should_resync_accent(
+    prev: [u8; 3],
+    next: [u8; 3],
+    last_sync_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if rgb_distance_sq(prev, next) < MIN_DWM_RGB_DIST_SQ {
+        return false;
+    }
+    if let Some(last) = last_sync_at {
+        if now.duration_since(last) < MIN_DWM_SYNC_COOLDOWN {
+            return false;
+        }
+    }
+    true
 }
 
 impl Drop for DwmThemeSync {
@@ -213,5 +252,31 @@ mod tests {
         let rgb = [0x1C, 0xD6, 0xAD];
         assert_eq!(rgb_to_abgr(rgb), 0xFFAD_D61C);
         assert_eq!(rgb_to_argb(rgb), 0xC41C_D6AD);
+    }
+
+    #[test]
+    fn dwm_resync_suppresses_small_color_drift_and_rapid_bursts() {
+        let t0 = Instant::now();
+        // Tiny 4-unit drift should never trigger a broadcast
+        assert!(!should_resync_accent(
+            [28, 214, 173],
+            [30, 212, 175],
+            Some(t0),
+            t0 + Duration::from_secs(10)
+        ));
+        // Large color shift within cooldown is deferred
+        assert!(!should_resync_accent(
+            [28, 214, 173],
+            [240, 80, 60],
+            Some(t0),
+            t0 + Duration::from_secs(2)
+        ));
+        // Large color shift after cooldown proceeds
+        assert!(should_resync_accent(
+            [28, 214, 173],
+            [240, 80, 60],
+            Some(t0),
+            t0 + Duration::from_secs(5)
+        ));
     }
 }

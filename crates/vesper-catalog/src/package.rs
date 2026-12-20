@@ -1,11 +1,15 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(feature = "archive")]
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vesper_protocol::{VideoFit, WallpaperSource};
+#[cfg(feature = "archive")]
 use zip::write::SimpleFileOptions;
+#[cfg(feature = "archive")]
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::CatalogError;
@@ -228,6 +232,7 @@ pub fn scan_packages_dir(root: &Path) -> Vec<InstalledPackage> {
 }
 
 /// Pack a validated wallpaper package directory into a portable `.vesper` ZIP archive.
+#[cfg(feature = "archive")]
 pub fn pack_vesper_archive(package_dir: &Path, archive_out: &Path) -> Result<u64, CatalogError> {
     let _ = load_package_dir(package_dir)?;
     if let Some(parent) = archive_out.parent() {
@@ -244,6 +249,7 @@ pub fn pack_vesper_archive(package_dir: &Path, archive_out: &Path) -> Result<u64
     Ok(total_written)
 }
 
+#[cfg(feature = "archive")]
 fn add_dir_recursive(
     root: &Path,
     current: &Path,
@@ -282,6 +288,7 @@ fn add_dir_recursive(
 /// Safely extract and validate a `.vesper` ZIP archive into `packages_root/<id>/`.
 ///
 /// Enforces zip-slip path traversal protection, uncompressed size caps, and `project.json` validation.
+#[cfg(feature = "archive")]
 pub fn unpack_vesper_archive(
     archive_path: &Path,
     packages_root: &Path,
@@ -389,6 +396,7 @@ mod tests {
         assert!(validate_relative_asset_path("assets/loop.mp4").is_ok());
     }
 
+    #[cfg(feature = "archive")]
     #[test]
     fn pack_and_unpack_vesper_archive_roundtrip_with_sha256() {
         let tmp_root = std::env::temp_dir().join(format!(

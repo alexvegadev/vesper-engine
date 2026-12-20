@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,25 +21,27 @@ use vesper_catalog::{
     default_packages_dir, default_update_staging_dir, detect_install_mode,
 };
 use vesper_protocol::{
-    BatteryPolicy, DaemonStatus, MonitorId, PauseReason, Request, Response, TargetMonitor,
-    VideoFit, WallpaperSource,
+    BatteryPolicy, DaemonStatus, MonitorId, PauseReason, Request, Response, StartupStatus,
+    TargetMonitor, UiActivationCommand, VideoFit, WallpaperSource,
 };
 
 use crate::UiArgs;
-use crate::app_icon::generate_vesper_icon_rgba;
-use crate::ipc_client::{send_request, spawn_daemon_process};
+use crate::ipc_client::{PersistentIpcClient, spawn_daemon_process};
 use crate::library::{LibraryFilter, LibraryItem, LocalLibrary, VIDEO_EXTENSIONS, WEB_EXTENSIONS};
 use crate::monitor_cursor::active_cursor_monitor;
 use crate::screens;
 use crate::screens::discover::{DiscoverSource, entry_thumb_key};
+use crate::single_instance;
 use crate::style::{self, AppThemeChoice};
 use crate::thumbs::{self, DecodedThumb};
-use crate::tray::{ShellAction, ShellEventBridge};
 use crate::widgets::{IconColor, IconKind, icon};
 use crate::win32_chrome::{ResizeEdge, begin_edge_resize};
 
 const HUD_WIDTH: f32 = 640.0;
 const HUD_HEIGHT: f32 = 440.0;
+
+/// Maximum decoded Discover thumbnails retained in RAM/VRAM (~31 MB at 440×248 RGBA).
+const MAX_CATALOG_THUMBS: usize = 72;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowKind {
@@ -70,7 +72,7 @@ pub enum Message {
     CloseMainWindow,
     ShowSystemMenu,
     ResizeWindow(ResizeEdge),
-    ShellAction(ShellAction),
+    UiActivation(UiActivationCommand),
     RefreshStatus,
     StatusReceived(Result<Response, String>),
     CommandFinished(Result<Response, String>),
@@ -104,6 +106,8 @@ pub enum Message {
     ToggleAudioLoopback(bool),
     ToggleAudioAutoMute(bool),
     ToggleAutoThemeDwm(bool),
+    ToggleStartup(bool),
+    StartupUpdated(Result<StartupStatus, String>),
     ThemeChanged(AppThemeChoice),
     // Phase 5+: Online Catalog (Aura sources), Async Thumbnails & Self-Updater
     CatalogSourceSelected(DiscoverSource),
@@ -129,7 +133,6 @@ pub enum Message {
     HudKeyPressed(keyboard::Key),
     OpenMainWindow,
     ToggleHud,
-    QuitAll,
 }
 
 pub fn hud_input_id() -> text_input::Id {
@@ -138,7 +141,12 @@ pub fn hud_input_id() -> text_input::Id {
 
 pub struct VesperApp {
     pipe_name: String,
-    shell_bridge: Option<ShellEventBridge>,
+    no_auto_daemon: bool,
+    auto_start_attempted: bool,
+    exit_after_command: bool,
+    ipc_client: PersistentIpcClient,
+    catalog_client: Option<CatalogClient>,
+    app_icon_rgba: Vec<u8>,
     app_icon_handle: iced_image::Handle,
     windows: BTreeMap<window::Id, WindowKind>,
     library: LocalLibrary,
@@ -147,9 +155,11 @@ pub struct VesperApp {
     local_thumbs: HashMap<String, iced_image::Handle>,
     local_thumbs_pending: HashSet<String>,
     catalog_thumbs: HashMap<String, iced_image::Handle>,
+    catalog_thumbs_order: VecDeque<String>,
     catalog_thumbs_pending: HashSet<String>,
     thumb_semaphore: Arc<Semaphore>,
     status: Option<DaemonStatus>,
+    local_startup: StartupStatus,
     last_message: String,
     daemon_online: bool,
 
@@ -189,12 +199,21 @@ pub struct VesperApp {
 }
 
 impl VesperApp {
-    pub fn new(args: UiArgs, shell_bridge: Option<ShellEventBridge>) -> (Self, Task<Message>) {
+    pub fn new(args: UiArgs) -> (Self, Task<Message>) {
         let library = LocalLibrary::load();
-        let app_icon_handle = iced_image::Handle::from_rgba(64, 64, generate_vesper_icon_rgba(64));
+        let app_icon_rgba = vesper_host::generate_vesper_icon_rgba(64);
+        let app_icon_handle = iced_image::Handle::from_rgba(64, 64, app_icon_rgba.clone());
+        let ipc_client = PersistentIpcClient::new(&args.pipe);
+        let catalog_client = CatalogClient::new().ok();
+        let local_startup = vesper_host::query_startup_status();
         let mut app = Self {
             pipe_name: args.pipe,
-            shell_bridge,
+            no_auto_daemon: args.no_auto_daemon,
+            auto_start_attempted: false,
+            exit_after_command: false,
+            ipc_client,
+            catalog_client,
+            app_icon_rgba,
             app_icon_handle,
             windows: BTreeMap::new(),
             library,
@@ -203,9 +222,11 @@ impl VesperApp {
             local_thumbs: HashMap::new(),
             local_thumbs_pending: HashSet::new(),
             catalog_thumbs: HashMap::new(),
+            catalog_thumbs_order: VecDeque::new(),
             catalog_thumbs_pending: HashSet::new(),
             thumb_semaphore: Arc::new(Semaphore::new(6)),
             status: None,
+            local_startup,
             last_message: "Connecting to vesper-daemon...".into(),
             daemon_online: false,
             main_maximized: false,
@@ -257,7 +278,7 @@ impl VesperApp {
         ];
         if args.hud {
             tasks.push(app.open_hud_task());
-        } else if !args.tray {
+        } else {
             tasks.push(app.open_main_window_task());
         }
 
@@ -283,17 +304,17 @@ impl VesperApp {
     }
 
     /// Declarative, event-driven subscriptions:
-    /// - Zero 60ms timers (tray & hotkey use a native blocking channel bridge)
-    /// - Zero status polling when minimized to tray
+    /// - Single-instance activation pipe listener (wakes on daemon tray clicks, hotkey, or re-launch)
+    /// - Status telemetry polling every 3 s while a UI window is open
     /// - Keyboard & focus listeners active ONLY when the Quick Switcher HUD is open
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![window::close_requests().map(Message::WindowCloseRequested)];
+        let mut subs = vec![
+            window::close_requests().map(Message::WindowCloseRequested),
+            single_instance::activation_subscription(self.pipe_name.clone())
+                .map(Message::UiActivation),
+        ];
 
-        if let Some(bridge) = &self.shell_bridge {
-            subs.push(bridge.subscription().map(Message::ShellAction));
-        }
-
-        // Only poll daemon telemetry while a window is visibly open (every 3s).
+        // Poll daemon telemetry while a window is visibly open (every 3s).
         if !self.windows.is_empty() {
             subs.push(time::every(Duration::from_secs(3)).map(|_| Message::RefreshStatus));
         }
@@ -347,7 +368,7 @@ impl VesperApp {
     }
 
     fn spawn_catalog_thumb_tasks(&mut self, entries: &[CatalogEntry]) -> Task<Message> {
-        let Ok(client) = CatalogClient::new() else {
+        let Some(client) = self.catalog_client.clone().or_else(|| CatalogClient::new().ok()) else {
             return Task::none();
         };
         let mut tasks = Vec::new();
@@ -383,12 +404,6 @@ impl VesperApp {
         }
     }
 
-    fn clear_hud_caches(&mut self) {
-        for cache in self.hud_preview_caches.values_mut() {
-            cache.clear();
-        }
-    }
-
     fn main_window_id(&self) -> Option<window::Id> {
         self.windows
             .iter()
@@ -401,14 +416,34 @@ impl VesperApp {
             .find_map(|(id, kind)| (*kind == WindowKind::QuickSwitcherHud).then_some(*id))
     }
 
-    fn vesper_window_icon() -> Option<window::Icon> {
+    fn vesper_window_icon(&self) -> Option<window::Icon> {
         const SIZE: u32 = 64;
-        window::icon::from_rgba(generate_vesper_icon_rgba(SIZE), SIZE, SIZE).ok()
+        window::icon::from_rgba(self.app_icon_rgba.clone(), SIZE, SIZE).ok()
+    }
+
+    fn insert_catalog_thumb(&mut self, key: String, handle: iced_image::Handle) {
+        if self.catalog_thumbs.insert(key.clone(), handle).is_none() {
+            self.catalog_thumbs_order.push_back(key);
+            while self.catalog_thumbs.len() > MAX_CATALOG_THUMBS {
+                if let Some(evicted) = self.catalog_thumbs_order.pop_front() {
+                    self.catalog_thumbs.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn release_transient_caches(&mut self) {
+        self.catalog_thumbs.clear();
+        self.catalog_thumbs_order.clear();
+        self.catalog_thumbs_pending.clear();
+        self.clear_active_preview_caches();
     }
 
     fn open_main_window_task(&mut self) -> Task<Message> {
         if let Some(id) = self.main_window_id() {
-            return window::gain_focus(id);
+            return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
         }
 
         let (id, open_task) = window::open(window::Settings {
@@ -419,15 +454,20 @@ impl VesperApp {
             transparent: true,
             resizable: true,
             exit_on_close_request: false,
-            icon: Self::vesper_window_icon(),
+            icon: self.vesper_window_icon(),
             ..Default::default()
         });
         self.main_maximized = false;
         self.windows.insert(id, WindowKind::Main);
-        Task::batch([
+        let mut tasks = vec![
             open_task.map(move |wid| Message::WindowOpened(wid, WindowKind::Main)),
             self.fetch_status_task(),
-        ])
+        ];
+        if self.active_tab == NavTab::Discover && !self.catalog_entries.is_empty() {
+            let entries = self.catalog_entries.clone();
+            tasks.push(self.spawn_catalog_thumb_tasks(&entries));
+        }
+        Task::batch(tasks)
     }
 
     fn open_hud_task(&mut self) -> Task<Message> {
@@ -448,7 +488,6 @@ impl VesperApp {
         };
         self.hud_query.clear();
         self.hud_selected = 0;
-        self.clear_hud_caches();
 
         let (id, open_task) = window::open(window::Settings {
             size: Size::new(HUD_WIDTH, HUD_HEIGHT),
@@ -458,7 +497,7 @@ impl VesperApp {
             resizable: false,
             level: window::Level::AlwaysOnTop,
             exit_on_close_request: false,
-            icon: Self::vesper_window_icon(),
+            icon: self.vesper_window_icon(),
             ..Default::default()
         });
         self.windows.insert(id, WindowKind::QuickSwitcherHud);
@@ -471,19 +510,28 @@ impl VesperApp {
     fn close_hud_task(&mut self) -> Task<Message> {
         if let Some(id) = self.hud_window_id() {
             self.windows.remove(&id);
+            if self.windows.is_empty() && !self.exit_after_command {
+                return iced::exit();
+            }
             return window::close(id);
         }
         Task::none()
     }
 
     fn fetch_status_task(&self) -> Task<Message> {
-        let pipe = self.pipe_name.clone();
-        Task::perform(send_request(pipe, Request::Status), Message::StatusReceived)
+        let ipc = self.ipc_client.clone();
+        Task::perform(
+            async move { ipc.send_request(Request::Status).await },
+            Message::StatusReceived,
+        )
     }
 
     fn send_command_task(&self, request: Request) -> Task<Message> {
-        let pipe = self.pipe_name.clone();
-        Task::perform(send_request(pipe, request), Message::CommandFinished)
+        let ipc = self.ipc_client.clone();
+        Task::perform(
+            async move { ipc.send_request(request).await },
+            Message::CommandFinished,
+        )
     }
 
     fn save_library_task(&self) -> Task<Message> {
@@ -534,11 +582,15 @@ impl VesperApp {
             }
             Message::WindowCloseRequested(id) => {
                 let kind = self.windows.remove(&id);
-                if self.shell_bridge.is_none() && self.windows.is_empty() {
+                if self.windows.is_empty() {
+                    if self.exit_after_command {
+                        return window::close(id);
+                    }
+                    info!("all UI windows closed; exiting vesper-ui (vesper-daemon remains in tray)");
                     return iced::exit();
                 }
                 if kind == Some(WindowKind::Main) {
-                    info!("main window hidden to system tray");
+                    self.release_transient_caches();
                 }
                 window::close(id)
             }
@@ -603,33 +655,16 @@ impl VesperApp {
                 }
                 Task::none()
             }
-            Message::ShellAction(action) => match action {
-                ShellAction::OpenMainWindow => self.open_main_window_task(),
-                ShellAction::ToggleQuickSwitcher => {
+            Message::UiActivation(cmd) => match cmd {
+                UiActivationCommand::OpenMain => self.open_main_window_task(),
+                UiActivationCommand::ToggleHud => {
                     if self.hud_window_id().is_some() {
                         self.close_hud_task()
                     } else {
                         self.open_hud_task()
                     }
                 }
-                ShellAction::NextWallpaper => self.send_command_task(Request::Next {
-                    target: TargetMonitor::All,
-                }),
-                ShellAction::TogglePause => {
-                    let is_paused = self.status.as_ref().is_some_and(|s| s.paused);
-                    let req = if is_paused {
-                        Request::Resume {
-                            reason: PauseReason::Manual,
-                        }
-                    } else {
-                        Request::Pause {
-                            reason: PauseReason::Manual,
-                        }
-                    };
-                    self.send_command_task(req)
-                }
-                ShellAction::StopDaemon => self.send_command_task(Request::Shutdown),
-                ShellAction::QuitUi => iced::exit(),
+                UiActivationCommand::Quit => iced::exit(),
             },
             Message::RefreshStatus => self.fetch_status_task(),
             Message::StatusReceived(result) => {
@@ -641,6 +676,7 @@ impl VesperApp {
                             .as_ref()
                             .is_none_or(|prev| prev.assignments != status.assignments);
                         self.daemon_online = true;
+                        self.auto_start_attempted = true;
                         if !was_online {
                             self.last_message = "Connected to vesper-daemon".into();
                         }
@@ -650,6 +686,7 @@ impl VesperApp {
                         if !self.volume_dragging {
                             self.volume_slider = (status.volume * 100.0).round() as u8;
                         }
+                        self.local_startup = status.startup.clone();
                         self.status = Some(status);
                         if assignments_changed {
                             self.clear_active_preview_caches();
@@ -658,12 +695,20 @@ impl VesperApp {
                     Ok(_) => {}
                     Err(err) => {
                         self.daemon_online = false;
+                        if !self.no_auto_daemon && !self.auto_start_attempted {
+                            self.auto_start_attempted = true;
+                            info!("vesper-daemon offline on UI launch; starting it automatically");
+                            return self.update(Message::StartDaemon);
+                        }
                         self.last_message = err;
                     }
                 }
                 Task::none()
             }
             Message::CommandFinished(result) => {
+                if self.exit_after_command {
+                    return iced::exit();
+                }
                 match result {
                     Ok(Response::Ack { message }) => {
                         self.last_message = message;
@@ -814,13 +859,13 @@ impl VesperApp {
             Message::StartDaemon => match spawn_daemon_process(&self.pipe_name) {
                 Ok(()) => {
                     self.last_message = "Starting vesper-daemon...".into();
-                    let pipe = self.pipe_name.clone();
+                    let ipc = self.ipc_client.clone();
                     Task::perform(
                         async move {
                             let mut last_res = Err("daemon offline".to_string());
                             for delay_ms in [350u64, 450, 600, 800, 1000] {
                                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                last_res = send_request(pipe.clone(), Request::Status).await;
+                                last_res = ipc.send_request(Request::Status).await;
                                 if last_res.is_ok() {
                                     break;
                                 }
@@ -916,6 +961,40 @@ impl VesperApp {
             Message::ToggleAutoThemeDwm(enabled) => {
                 self.send_command_task(Request::SetAutoTheme { enabled })
             }
+            Message::ToggleStartup(enabled) => {
+                if self.daemon_online {
+                    self.send_command_task(Request::SetStartup { enabled })
+                } else {
+                    Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                vesper_host::set_startup_enabled(enabled)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .map_err(|e| format!("startup worker panicked: {e}"))?
+                        },
+                        Message::StartupUpdated,
+                    )
+                }
+            }
+            Message::StartupUpdated(res) => {
+                match res {
+                    Ok(status) => {
+                        self.last_message = if status.enabled {
+                            "Windows logon startup enabled".into()
+                        } else {
+                            "Windows logon startup disabled".into()
+                        };
+                        self.local_startup = status;
+                    }
+                    Err(err) => {
+                        self.last_message = format!("Startup error: {err}");
+                        self.local_startup = vesper_host::query_startup_status();
+                    }
+                }
+                Task::none()
+            }
             Message::ThemeChanged(choice) => {
                 self.theme_choice = choice;
                 self.last_message = format!("Theme switched to {choice}");
@@ -950,9 +1029,13 @@ impl VesperApp {
                 let source = self.catalog_source;
                 let query = self.catalog_query.clone();
                 let page = self.catalog_page;
+                let client_opt = self.catalog_client.clone();
                 Task::perform(
                     async move {
-                        let client = CatalogClient::new().map_err(|e| e.to_string())?;
+                        let client = match client_opt {
+                            Some(c) => c,
+                            None => CatalogClient::new().map_err(|e| e.to_string())?,
+                        };
                         match source {
                             DiscoverSource::All => client
                                 .fetch_all_aura_sources(&query, page)
@@ -1002,8 +1085,10 @@ impl VesperApp {
             Message::CatalogThumbLoaded(key, decoded) => {
                 self.catalog_thumbs_pending.remove(&key);
                 if let Some(d) = decoded {
-                    self.catalog_thumbs
-                        .insert(key, iced_image::Handle::from_rgba(d.width, d.height, d.rgba));
+                    self.insert_catalog_thumb(
+                        key,
+                        iced_image::Handle::from_rgba(d.width, d.height, d.rgba),
+                    );
                 }
                 Task::none()
             }
@@ -1019,9 +1104,13 @@ impl VesperApp {
                 self.catalog_downloading_id = Some(entry.id.clone());
                 self.last_message = format!("Downloading '{}'...", entry.title);
                 let accent = entry.accent_rgb;
+                let client_opt = self.catalog_client.clone();
                 Task::perform(
                     async move {
-                        let client = CatalogClient::new().map_err(|e| e.to_string())?;
+                        let client = match client_opt {
+                            Some(c) => c,
+                            None => CatalogClient::new().map_err(|e| e.to_string())?,
+                        };
                         let root = default_packages_dir();
                         let pkg = client
                             .download_to_package(&entry, &root)
@@ -1124,6 +1213,7 @@ impl VesperApp {
                     check.latest_version, check.install_mode
                 );
                 let pipe = self.pipe_name.clone();
+                let ipc = self.ipc_client.clone();
                 Task::perform(
                     async move {
                         let client = UpdateClient::new().map_err(|e| e.to_string())?;
@@ -1134,7 +1224,7 @@ impl VesperApp {
 
                         // Stop running daemon so files aren't locked during upgrade.
                         let was_daemon_running =
-                            send_request(pipe.clone(), Request::Shutdown).await.is_ok();
+                            ipc.send_request(Request::Shutdown).await.is_ok();
                         if was_daemon_running {
                             tokio::time::sleep(Duration::from_millis(350)).await;
                         }
@@ -1180,7 +1270,6 @@ impl VesperApp {
             Message::HudQueryChanged(q) => {
                 self.hud_query = q;
                 self.hud_selected = 0;
-                self.clear_hud_caches();
                 Task::none()
             }
             Message::HudSelectIndex(idx) => {
@@ -1201,6 +1290,9 @@ impl VesperApp {
                     TargetMonitor::All
                 };
                 self.last_message = format!("Quick Switcher applied '{}'", item.title);
+                if self.main_window_id().is_none() {
+                    self.exit_after_command = true;
+                }
                 Task::batch([self.apply_item_task(&item, target), self.close_hud_task()])
             }
             Message::HudToggleTargetScope => {
@@ -1217,14 +1309,12 @@ impl VesperApp {
                     keyboard::Key::Named(Named::ArrowDown) => {
                         if count > 0 {
                             self.hud_selected = (self.hud_selected + 1) % count;
-                            self.clear_hud_caches();
                         }
                         Task::none()
                     }
                     keyboard::Key::Named(Named::ArrowUp) => {
                         if count > 0 {
                             self.hud_selected = (self.hud_selected + count - 1) % count;
-                            self.clear_hud_caches();
                         }
                         Task::none()
                     }
@@ -1244,7 +1334,6 @@ impl VesperApp {
                     self.open_hud_task()
                 }
             }
-            Message::QuitAll => iced::exit(),
         }
     }
 
@@ -1268,10 +1357,17 @@ impl VesperApp {
 
     fn view_main(&self) -> Element<'_, Message> {
         let hotkey_label = self
-            .shell_bridge
+            .status
             .as_ref()
-            .map(|b| b.hotkey_label.as_str())
+            .map(|s| s.hotkey_label.as_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or("Ctrl+Alt+Space");
+
+        let startup_status = self
+            .status
+            .as_ref()
+            .map(|s| &s.startup)
+            .unwrap_or(&self.local_startup);
 
         let titlebar = self.view_titlebar();
         let sidebar = self.view_sidebar(hotkey_label);
@@ -1310,6 +1406,7 @@ impl VesperApp {
             NavTab::Monitors => screens::monitors::view(self.status.as_ref(), &self.selected_target),
             NavTab::Settings => screens::settings::view(
                 self.status.as_ref(),
+                startup_status,
                 &self.pipe_name,
                 hotkey_label,
                 self.theme_choice,
@@ -1489,7 +1586,14 @@ impl VesperApp {
                     .padding(Padding::from([8, 11]))
                     .style(style::window_close_button)
                     .on_press(Message::CloseMainWindow),
-                container(text("Hide to System Tray").size(11))
+                container(
+                    text(if self.daemon_online {
+                        "Close Window (Daemon stays in tray)"
+                    } else {
+                        "Close Window"
+                    })
+                    .size(11),
+                )
                     .padding(Padding::from([4, 8]))
                     .style(style::tooltip_box),
                 tooltip::Position::Bottom,
@@ -1696,11 +1800,11 @@ impl VesperApp {
 
         let footer = column![
             text(&self.last_message).size(11).style(style::muted_text),
-            button(text("Quit Vesper UI").size(11).font(style::font_medium()))
+            button(text("Close Window").size(11).font(style::font_medium()))
                 .width(Length::Fill)
                 .padding(Padding::from([7, 10]))
                 .style(style::subtle_button)
-                .on_press(Message::QuitAll),
+                .on_press(Message::CloseMainWindow),
         ]
         .spacing(8);
 

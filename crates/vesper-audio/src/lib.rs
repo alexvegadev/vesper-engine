@@ -7,4 +7,6 @@ pub mod sessions;
 
 pub use fft::{AudioSpectrum, FFT_SIZE, SPECTRUM_BANDS, SpectrumAnalyzer};
 pub use loopback::AudioLoopbackEngine;
-pub use sessions::{AutoMuteTracker, ExternalAudioState, detect_external_audible_session};
+pub use sessions::{
+    AutoMuteTracker, ExternalAudioMonitor, ExternalAudioState, detect_external_audible_session,
+};

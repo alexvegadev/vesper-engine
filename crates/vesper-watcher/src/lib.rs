@@ -70,6 +70,7 @@ pub struct Win32Watcher {
     policy: WatcherPolicy,
     own_pid: u32,
     last_poll: Instant,
+    last_power_poll: Instant,
     fullscreen: FullscreenDetection,
     power: PowerSnapshot,
     session_locked: bool,
@@ -77,9 +78,13 @@ pub struct Win32Watcher {
     effective_fps: u32,
 }
 
+/// Fallback interval for polling `GetSystemPowerStatus` when no `WM_POWERBROADCAST` arrives.
+const POWER_POLL_FALLBACK_INTERVAL: Duration = Duration::from_secs(15);
+
 impl Win32Watcher {
     pub fn new(policy: WatcherPolicy, base_target_fps: u32) -> Self {
         let own_pid = std::process::id();
+        let now = Instant::now();
         let power = query_power_status();
         let fullscreen = detect_fullscreen(&policy, own_pid);
         let decision = evaluate_policy(
@@ -94,7 +99,8 @@ impl Win32Watcher {
         Self {
             policy,
             own_pid,
-            last_poll: Instant::now(),
+            last_poll: now,
+            last_power_poll: now,
             fullscreen,
             power,
             session_locked: false,
@@ -121,6 +127,7 @@ impl Win32Watcher {
 
     pub fn refresh_power_now(&mut self) {
         self.power = query_power_status();
+        self.last_power_poll = Instant::now();
     }
 
     /// Evaluate immediately using cached signals (e.g., right after an event-driven WTS or power message).
@@ -141,14 +148,40 @@ impl Win32Watcher {
     ///
     /// Returns `Some(WatcherDecision)` whenever a poll runs.
     pub fn poll_if_due(&mut self, base_target_fps: u32) -> Option<WatcherDecision> {
-        let interval = Duration::from_millis(self.policy.poll_interval_ms.clamp(150, 2000));
-        if self.last_poll.elapsed() < interval {
+        let now = Instant::now();
+        let need_fullscreen =
+            self.policy.pause_on_fullscreen && !self.session_locked && !self.display_off;
+        let fs_interval = Duration::from_millis(self.policy.poll_interval_ms.clamp(150, 2000));
+        let fs_due = need_fullscreen && now.duration_since(self.last_poll) >= fs_interval;
+        let power_due = now.duration_since(self.last_power_poll) >= POWER_POLL_FALLBACK_INTERVAL;
+
+        if !fs_due && !power_due {
             return None;
         }
-        self.last_poll = Instant::now();
-        self.fullscreen = detect_fullscreen(&self.policy, self.own_pid);
-        self.power = query_power_status();
+        if fs_due {
+            self.last_poll = now;
+            self.fullscreen = detect_fullscreen(&self.policy, self.own_pid);
+        }
+        if power_due {
+            self.last_power_poll = now;
+            self.power = query_power_status();
+        }
         Some(self.evaluate_now(base_target_fps))
+    }
+
+    /// Exact duration until the next periodic watcher poll is due, allowing the daemon main
+    /// thread to sleep in `MsgWaitForMultipleObjectsEx` without extraneous wakeups.
+    pub fn time_until_next_poll(&self) -> Duration {
+        let now = Instant::now();
+        let power_rem = POWER_POLL_FALLBACK_INTERVAL
+            .saturating_sub(now.duration_since(self.last_power_poll));
+        if self.policy.pause_on_fullscreen && !self.session_locked && !self.display_off {
+            let fs_interval = Duration::from_millis(self.policy.poll_interval_ms.clamp(150, 2000));
+            let fs_rem = fs_interval.saturating_sub(now.duration_since(self.last_poll));
+            fs_rem.min(power_rem)
+        } else {
+            power_rem
+        }
     }
 
     pub fn status(&self) -> WatcherStatus {

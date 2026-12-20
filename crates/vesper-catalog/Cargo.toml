@@ -4,23 +4,38 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["network", "archive", "updater"]
+network = ["dep:reqwest", "dep:tokio", "dep:tracing"]
+archive = ["dep:zip"]
+updater = [
+    "network",
+    "archive",
+    "dep:self-replace",
+    "dep:self_update",
+    "dep:semver",
+    "dep:tempfile",
+    "dep:windows",
+]
+
 [dependencies]
 dirs.workspace = true
 hex.workspace = true
-reqwest.workspace = true
-self-replace.workspace = true
-self_update.workspace = true
-semver.workspace = true
+reqwest = { workspace = true, optional = true }
+self-replace = { workspace = true, optional = true }
+self_update = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio.workspace = true
-tracing.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time", "fs", "io-util"], optional = true }
+tracing = { workspace = true, optional = true }
 vesper-protocol.workspace = true
-zip.workspace = true
+zip = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true
+optional = true
 features = ["Win32_System_Registry"]

@@ -21,6 +21,129 @@ pub struct ExternalAudioState {
     pub app_name: Option<String>,
 }
 
+/// Cached COM monitor for inspecting active Windows audio sessions via `IAudioSessionManager2`
+/// without calling `CoCreateInstance` / `Activate` / `OpenProcess` on every poll tick.
+#[derive(Default)]
+pub struct ExternalAudioMonitor {
+    enumerator: Option<IMMDeviceEnumerator>,
+    manager: Option<IAudioSessionManager2>,
+    last_pid: u32,
+    last_pid_name: Option<String>,
+}
+
+impl ExternalAudioMonitor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inspect active Windows audio sessions on the default render device, reusing cached COM
+    /// interfaces and PID basenames. Re-acquires automatically if the default endpoint changes.
+    pub fn detect(&mut self, own_pid: u32, audible_peak_threshold: f32) -> ExternalAudioState {
+        if self.manager.is_none() && !self.acquire_manager() {
+            return ExternalAudioState::default();
+        }
+
+        let session_enum = match self
+            .manager
+            .as_ref()
+            .and_then(|mgr| unsafe { mgr.GetSessionEnumerator() }.ok())
+        {
+            Some(e) => e,
+            None => {
+                // Default audio device may have changed or disconnected; re-acquire once.
+                self.manager = None;
+                if !self.acquire_manager() {
+                    return ExternalAudioState::default();
+                }
+                match self
+                    .manager
+                    .as_ref()
+                    .and_then(|mgr| unsafe { mgr.GetSessionEnumerator() }.ok())
+                {
+                    Some(e) => e,
+                    None => {
+                        self.manager = None;
+                        return ExternalAudioState::default();
+                    }
+                }
+            }
+        };
+
+        let Ok(count) = (unsafe { session_enum.GetCount() }) else {
+            self.manager = None;
+            return ExternalAudioState::default();
+        };
+
+        for idx in 0..count {
+            let Ok(control) = (unsafe { session_enum.GetSession(idx) }) else {
+                continue;
+            };
+            let Ok(state) = (unsafe { control.GetState() }) else {
+                continue;
+            };
+            if state != AudioSessionStateActive {
+                continue;
+            }
+
+            let Ok(ctrl2) = control.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            if unsafe { ctrl2.IsSystemSoundsSession() } == S_OK {
+                continue;
+            }
+            let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+            if pid == 0 || pid == own_pid {
+                continue;
+            }
+
+            let peak = control
+                .cast::<IAudioMeterInformation>()
+                .ok()
+                .and_then(|meter| unsafe { meter.GetPeakValue() }.ok())
+                .unwrap_or(0.0);
+
+            if peak >= audible_peak_threshold {
+                let app_name = if self.last_pid == pid {
+                    self.last_pid_name.clone()
+                } else {
+                    let name = query_process_basename(pid);
+                    self.last_pid = pid;
+                    self.last_pid_name = name.clone();
+                    name
+                };
+                debug!(pid, peak, app = ?app_name, "detected audible external audio session");
+                return ExternalAudioState {
+                    audible: true,
+                    app_name,
+                };
+            }
+        }
+
+        ExternalAudioState::default()
+    }
+
+    fn acquire_manager(&mut self) -> bool {
+        if self.enumerator.is_none() {
+            self.enumerator = unsafe {
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            }
+            .ok();
+        }
+        let Some(enumerator) = &self.enumerator else {
+            return false;
+        };
+        let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+            return false;
+        };
+        let Ok(manager) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) })
+        else {
+            return false;
+        };
+        self.manager = Some(manager);
+        true
+    }
+}
+
 /// Inspect active Windows audio sessions on the default render device and return whether
 /// any **other** application (excluding `own_pid` and system sounds) is actively producing
 /// audible sound (`peak >= audible_peak_threshold`).
@@ -28,64 +151,8 @@ pub fn detect_external_audible_session(
     own_pid: u32,
     audible_peak_threshold: f32,
 ) -> ExternalAudioState {
-    let Ok(enumerator) = (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) })
-    else {
-        return ExternalAudioState::default();
-    };
-    let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
-        return ExternalAudioState::default();
-    };
-    let Ok(manager) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else {
-        return ExternalAudioState::default();
-    };
-    let Ok(session_enum) = (unsafe { manager.GetSessionEnumerator() }) else {
-        return ExternalAudioState::default();
-    };
-    let Ok(count) = (unsafe { session_enum.GetCount() }) else {
-        return ExternalAudioState::default();
-    };
-
-    for idx in 0..count {
-        let Ok(control) = (unsafe { session_enum.GetSession(idx) }) else {
-            continue;
-        };
-        let Ok(state) = (unsafe { control.GetState() }) else {
-            continue;
-        };
-        if state != AudioSessionStateActive {
-            continue;
-        }
-
-        let Ok(ctrl2) = control.cast::<IAudioSessionControl2>() else {
-            continue;
-        };
-        // Skip Windows system sounds (notification chimes, etc.)
-        if unsafe { ctrl2.IsSystemSoundsSession() } == S_OK {
-            continue;
-        }
-        let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
-        if pid == 0 || pid == own_pid {
-            continue;
-        }
-
-        // Check actual audible peak level so muted/idle active streams don't false-trigger.
-        let peak = control
-            .cast::<IAudioMeterInformation>()
-            .ok()
-            .and_then(|meter| unsafe { meter.GetPeakValue() }.ok())
-            .unwrap_or(0.0);
-
-        if peak >= audible_peak_threshold {
-            let app_name = query_process_basename(pid);
-            debug!(pid, peak, app = ?app_name, "detected audible external audio session");
-            return ExternalAudioState {
-                audible: true,
-                app_name,
-            };
-        }
-    }
-
-    ExternalAudioState::default()
+    let mut monitor = ExternalAudioMonitor::new();
+    monitor.detect(own_pid, audible_peak_threshold)
 }
 
 /// Hysteresis-smoothed auto-mute tracker that mutes wallpaper audio immediately on external

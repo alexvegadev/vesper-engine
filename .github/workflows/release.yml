@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       tag:
@@ -22,20 +27,30 @@ on:
         type: boolean
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.workflow_run.head_branch || github.ref }}
   cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  release-windows-x64:
-    name: Build & Publish Windows x64 Release
-    runs-on: windows-latest
+  prepare:
+    name: Resolve & Check Release Version
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      target_commitish: ${{ steps.meta.outputs.target_commitish }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
 
       - name: Resolve and validate release version
@@ -45,6 +60,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           $cargoToml = Get-Content -Path "Cargo.toml" -Raw
           if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
@@ -54,7 +70,7 @@ jobs:
 
           if ($env:EVENT_NAME -eq "push") {
             $tagName = $env:REF_NAME.Trim()
-          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+          } elseif ($env:EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
             $tagName = $env:INPUT_TAG.Trim()
           } else {
             $tagName = "v$cargoVersion"
@@ -73,15 +89,44 @@ jobs:
             throw "Git tag version '$version' does not match Cargo.toml workspace version '$cargoVersion'. Bump Cargo.toml before tagging."
           }
 
+          $shouldRelease = "true"
+          if ($env:EVENT_NAME -eq "workflow_run") {
+            $remoteTag = git ls-remote --tags origin "refs/tags/$tagName"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to query remote tags from origin."
+            }
+            if (-not [string]::IsNullOrWhiteSpace(($remoteTag | Out-String))) {
+              Write-Host "Tag $tagName already exists on origin; skipping automated release."
+              $shouldRelease = "false"
+            }
+          }
+
           $isPrerelease = if ($version -match '-') { "true" } else { "false" }
 
-          Write-Host "Tag:        $tagName"
-          Write-Host "Version:    $version"
-          Write-Host "Prerelease: $isPrerelease"
+          Write-Host "Event:          $env:EVENT_NAME"
+          Write-Host "Target SHA:     $env:TARGET_SHA"
+          Write-Host "Tag:            $tagName"
+          Write-Host "Version:        $version"
+          Write-Host "Prerelease:     $isPrerelease"
+          Write-Host "Should release: $shouldRelease"
 
+          "should_release=$shouldRelease" >> $env:GITHUB_OUTPUT
           "tag_name=$tagName" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
           "is_prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+          "target_commitish=$env:TARGET_SHA" >> $env:GITHUB_OUTPUT
+
+  release-windows-x64:
+    name: Build & Publish Windows x64 Release
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_commitish }}
+          fetch-depth: 0
 
       - name: Setup Rust stable (MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -126,13 +171,13 @@ jobs:
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File installer\package-release.ps1 `
-            -Version "${{ steps.meta.outputs.version }}" `
+            -Version "${{ needs.prepare.outputs.version }}" `
             -RequireInstallers
 
       - name: Verify release artifacts and SHA256SUMS.txt
         shell: pwsh
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
+          $ver = "${{ needs.prepare.outputs.version }}"
           $expectedFiles = @(
             "vesper-engine-$ver-windows-x64.zip",
             "vesper-engine-$ver-setup.exe",
@@ -180,7 +225,7 @@ jobs:
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: vesper-engine-${{ steps.meta.outputs.tag_name }}-windows-x64
+          name: vesper-engine-${{ needs.prepare.outputs.tag_name }}-windows-x64
           path: |
             dist/vesper-engine-*-windows-x64.zip
             dist/vesper-engine-*-setup.exe
@@ -189,14 +234,15 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: github.event_name == 'push' || inputs.publish_release == true
+        if: github.event_name == 'push' || github.event_name == 'workflow_run' || inputs.publish_release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag_name }}
-          name: Vesper Engine ${{ steps.meta.outputs.tag_name }}
+          tag_name: ${{ needs.prepare.outputs.tag_name }}
+          target_commitish: ${{ needs.prepare.outputs.target_commitish }}
+          name: Vesper Engine ${{ needs.prepare.outputs.tag_name }}
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
-          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
           draft: ${{ inputs.draft == true }}
           fail_on_unmatched_files: true
           files: |

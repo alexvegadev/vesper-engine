@@ -6,7 +6,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Length, Padding};
 use vesper_catalog::{InstallMode, UpdateCheckResult};
-use vesper_protocol::{BatteryPolicy, DaemonStatus, VideoFit};
+use vesper_protocol::{BatteryPolicy, DaemonStatus, StartupStatus, VideoFit};
 
 use crate::app::Message;
 use crate::style::{self, AppThemeChoice};
@@ -97,6 +97,7 @@ impl fmt::Display for VideoFitOption {
 #[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     status: Option<&'a DaemonStatus>,
+    startup: &'a StartupStatus,
     pipe_name: &'a str,
     hotkey_label: &'a str,
     theme_choice: AppThemeChoice,
@@ -330,7 +331,82 @@ pub fn view<'a>(
     .width(Length::Fill)
     .style(style::card(false));
 
-    // 4. Appearance, WCAG Auto-Theming & Daemon Card
+    // 4. Startup & System Tray Card
+    let (startup_badge_text, startup_badge_color) = if startup.disabled_by_windows {
+        ("DISABLED IN TASK MANAGER", Color::from_rgb(0.96, 0.72, 0.28))
+    } else if startup.enabled && !startup.matches_current_exe {
+        ("PATH MISMATCH", Color::from_rgb(0.96, 0.72, 0.28))
+    } else if startup.enabled {
+        ("ENABLED", Color::from_rgb(0.16, 0.88, 0.70))
+    } else {
+        ("OFF", Color::from_rgb(0.55, 0.58, 0.66))
+    };
+
+    let startup_detail = if startup.disabled_by_windows {
+        "Disabled in Windows Task Manager Startup Apps. Toggle on to re-enable Vesper Engine at logon."
+            .to_string()
+    } else if startup.enabled && !startup.matches_current_exe {
+        format!(
+            "Startup entry points to a different location ({}). Click Repair Startup Path to update it to this build.",
+            startup.registered_command.as_deref().unwrap_or("unknown")
+        )
+    } else if startup.enabled {
+        "Starts vesper-daemon automatically at Windows logon with the system tray icon active (zero idle UI RAM/VRAM)."
+            .to_string()
+    } else {
+        "Enable to launch your live wallpaper and system tray icon automatically when you sign in to Windows."
+            .to_string()
+    };
+
+    let mut startup_col = column![
+        row![
+            text("Startup & System Tray")
+                .size(15)
+                .font(style::font_semibold()),
+            Space::with_width(Length::Fill),
+            container(
+                text(startup_badge_text)
+                    .size(10)
+                    .font(style::font_bold())
+                    .color(startup_badge_color)
+            )
+            .padding(Padding::from([3, 10]))
+            .style(style::pill(startup_badge_color)),
+        ]
+        .align_y(Alignment::Center),
+        toggler(startup.enabled)
+            .label("Start Vesper Engine with Windows (background daemon & system tray)")
+            .on_toggle(Message::ToggleStartup)
+            .style(style::clean_toggler)
+            .size(18),
+        text(startup_detail).size(12).style(style::muted_text),
+        text(format!(
+            "Closing this window exits the UI cleanly to free GPU/RAM while vesper-daemon remains active in the Windows system tray. Quick Switcher hotkey: {hotkey_label}."
+        ))
+        .size(11)
+        .style(style::muted_text),
+    ]
+    .spacing(10);
+
+    if startup.enabled && !startup.matches_current_exe {
+        startup_col = startup_col.push(
+            button(
+                text("Repair Startup Path")
+                    .size(12)
+                    .font(style::font_semibold()),
+            )
+            .padding(Padding::from([7, 14]))
+            .style(style::primary_button)
+            .on_press(Message::ToggleStartup(true)),
+        );
+    }
+
+    let startup_card = container(startup_col)
+        .padding(20)
+        .width(Length::Fill)
+        .style(style::card(false));
+
+    // 5. Appearance, WCAG Auto-Theming & Daemon Card
     let palette = status.map(|s| s.palette.clone()).unwrap_or_default();
     let auto_theme_dwm = status
         .map(|s| s.theme_policy.auto_theme_dwm)
@@ -448,7 +524,7 @@ pub fn view<'a>(
     column![
         hero,
         scrollable(
-            column![perf_card, watcher_card, audio_card, appearance_card]
+            column![perf_card, watcher_card, audio_card, startup_card, appearance_card]
                 .spacing(14)
                 .padding(Padding {
                     top: 2.0,

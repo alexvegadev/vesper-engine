@@ -20,6 +20,32 @@ pub fn pipe_path(name: &str) -> String {
     }
 }
 
+/// Build the full Windows Named Pipe path used by `vesper-ui` for single-instance
+/// activation and daemon-to-UI coordination (`OpenMain` / `ToggleHud` / `Quit`).
+pub fn ui_activation_pipe_path(pipe_name: &str) -> String {
+    let bare = pipe_name.strip_prefix(r"\\.\pipe\").unwrap_or(pipe_name);
+    let sanitized: String = bare
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!(r"\\.\pipe\vesper-engine-ui-{sanitized}")
+}
+
+/// Control commands sent to a running `vesper-ui` instance over its activation pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiActivationCommand {
+    OpenMain,
+    ToggleHud,
+    Quit,
+}
+
 /// Versioned request envelope sent from CLI/UI clients to the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequestEnvelope {
@@ -108,6 +134,9 @@ pub enum Request {
         auto_mute_on_external_audio: Option<bool>,
     },
     SetAutoTheme {
+        enabled: bool,
+    },
+    SetStartup {
         enabled: bool,
     },
     Shutdown,
@@ -250,5 +279,32 @@ mod tests {
             pipe_path(r"\\.\pipe\custom-pipe"),
             r"\\.\pipe\custom-pipe"
         );
+    }
+
+    #[test]
+    fn ui_activation_pipe_and_startup_request_roundtrip() {
+        assert_eq!(
+            ui_activation_pipe_path("vesper-engine-v1"),
+            r"\\.\pipe\vesper-engine-ui-vesper-engine-v1"
+        );
+        assert_eq!(
+            ui_activation_pipe_path(r"\\.\pipe\test pipe/1"),
+            r"\\.\pipe\vesper-engine-ui-test_pipe_1"
+        );
+
+        let req = RequestEnvelope::new(Request::SetStartup { enabled: true });
+        let encoded = encode_line(&req).expect("encode SetStartup");
+        let decoded: RequestEnvelope = decode_line(&encoded).expect("decode SetStartup");
+        assert_eq!(req, decoded);
+
+        for cmd in [
+            UiActivationCommand::OpenMain,
+            UiActivationCommand::ToggleHud,
+            UiActivationCommand::Quit,
+        ] {
+            let line = encode_line(&cmd).expect("encode activation cmd");
+            let back: UiActivationCommand = decode_line(&line).expect("decode activation cmd");
+            assert_eq!(cmd, back);
+        }
     }
 }

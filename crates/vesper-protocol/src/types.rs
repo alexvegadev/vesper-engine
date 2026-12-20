@@ -385,6 +385,22 @@ pub struct WallpaperAssignment {
     pub backend: String,
 }
 
+/// Windows logon auto-start registration state (`HKCU\...\Run` + `StartupApproved`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StartupStatus {
+    /// True when registered in `HKCU\...\Run` and NOT disabled in Windows Task Manager Startup Apps.
+    pub enabled: bool,
+    /// Raw command string stored under `HKCU\...\Run\VesperEngineDaemon`, if present.
+    #[serde(default)]
+    pub registered_command: Option<String>,
+    /// True when the registered executable path matches the current sibling `vesper-daemon.exe`.
+    #[serde(default)]
+    pub matches_current_exe: bool,
+    /// True when Windows Task Manager / Settings → Startup Apps has explicitly disabled the entry.
+    #[serde(default)]
+    pub disabled_by_windows: bool,
+}
+
 /// Snapshot of the daemon's runtime state returned by `status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -409,6 +425,10 @@ pub struct DaemonStatus {
     pub palette: PaletteInfo,
     #[serde(default)]
     pub theme_policy: ThemePolicy,
+    #[serde(default)]
+    pub startup: StartupStatus,
+    #[serde(default)]
+    pub hotkey_label: String,
     pub monitors: Vec<MonitorInfo>,
     pub assignments: Vec<WallpaperAssignment>,
 }

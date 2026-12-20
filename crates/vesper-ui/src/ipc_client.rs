@@ -123,6 +123,15 @@ pub async fn send_request(pipe_name: String, request: Request) -> Result<Respons
     pipe.roundtrip(&encoded).await
 }
 
+/// Check whether a `vesper-daemon` Named Pipe is currently accepting connections.
+pub fn is_daemon_running(pipe_name: &str) -> bool {
+    let full = pipe_path(pipe_name);
+    match std::fs::OpenOptions::new().read(true).write(true).open(&full) {
+        Ok(_) => true,
+        Err(err) => err.raw_os_error() == Some(ERROR_PIPE_BUSY),
+    }
+}
+
 /// Spawn `vesper-daemon.exe` from the same directory as `vesper-ui.exe` (or via `PATH`).
 pub fn spawn_daemon_process(pipe_name: &str) -> Result<(), String> {
     let daemon_exe = std::env::current_exe()

@@ -1,0 +1,89 @@
+name: Backmerge to develop
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [closed]
+
+concurrency:
+  group: backmerge-main-to-develop
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  backmerge-pr:
+    name: Open Back-Merge PR (main -> develop)
+    if: >-
+      github.event.pull_request.merged == true &&
+      (startsWith(github.head_ref, 'release/') || startsWith(github.head_ref, 'hotfix/'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.BACKPORT_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Open or update back-merge PR into develop
+        env:
+          GH_TOKEN: ${{ secrets.BACKPORT_TOKEN || secrets.GITHUB_TOKEN }}
+          SOURCE_BRANCH: ${{ github.head_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
+        run: |
+          set -euo pipefail
+
+          git fetch origin main develop
+
+          if git merge-base --is-ancestor origin/main origin/develop; then
+            echo "develop already contains all commits from main; skipping back-merge PR."
+            exit 0
+          fi
+
+          conflict_note=""
+          if ! git merge-tree --write-tree origin/develop origin/main >/dev/null 2>&1; then
+            conflict_note=$'\n> [!WARNING]\n> Merge conflicts were detected between `main` and `develop`. Resolve conflicts locally and push to `develop` or update the PR before merging.\n'
+          fi
+
+          existing_pr=$(gh pr list \
+            --base develop \
+            --head main \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [ -n "$existing_pr" ]; then
+            echo "Back-merge PR #${existing_pr} is already open; posting traceability comment."
+            gh pr comment "$existing_pr" --body "$(cat <<EOF
+          Updated \`main\` after merging #${PR_NUMBER} (\`${SOURCE_BRANCH}\` -> \`main\`, commit \`${MERGE_SHA}\`) by @${MERGED_BY}.
+          ${conflict_note}
+          EOF
+          )"
+            exit 0
+          fi
+
+          body=$(cat <<EOF
+          ## Automated Back-Merge (\`main\` -> \`develop\`)
+
+          Triggered automatically after merging **#${PR_NUMBER}** (\`${SOURCE_BRANCH}\` -> \`main\`).
+
+          - **Source branch:** \`${SOURCE_BRANCH}\`
+          - **Merged PR:** #${PR_NUMBER}
+          - **Merge commit:** \`${MERGE_SHA}\`
+          - **Merged by:** @${MERGED_BY}
+          ${conflict_note}
+          Review and merge this PR to keep \`develop\` in sync with \`main\`.
+          EOF
+          )
+
+          gh pr create \
+            --base develop \
+            --head main \
+            --title "chore(backmerge): sync main into develop (${SOURCE_BRANCH})" \
+            --body "$body"

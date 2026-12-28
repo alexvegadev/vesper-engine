@@ -166,6 +166,8 @@ jobs:
             $env:PATH = "$dotnetTools;$env:PATH"
           }
           Write-Host "==> wix version: $(& wix --version)"
+          wix extension add WixToolset.UI.wixext/4.0.5
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install the WiX v4 UI extension" }
 
       - name: Build and package Windows x64 release artifacts
         shell: pwsh

@@ -93,7 +93,9 @@ try {
     if ($wix) {
         Write-Host "==> Building WiX v4 MSI installer (MSI version $MsiVersion)..." -ForegroundColor Cyan
         $MsiPath = Join-Path $DistDir "vesper-engine-$Version-x64.msi"
-        & $wix.Source build (Join-Path $RepoRoot "installer\vesper-engine.wxs") -d "Version=$MsiVersion" -o $MsiPath
+        & $wix.Source build (Join-Path $RepoRoot "installer\vesper-engine.wxs") `
+            -ext WixToolset.UI.wixext -loc (Join-Path $RepoRoot "installer\en-us.wxl") `
+            -d "Version=$MsiVersion" -o $MsiPath
         if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
         if (-not (Test-Path $MsiPath)) { throw "Expected MSI installer not produced: $MsiPath" }
         Write-Host "==> Created MSI installer: $MsiPath" -ForegroundColor Green

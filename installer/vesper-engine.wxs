@@ -1,5 +1,5 @@
 <!-- Vesper Engine — WiX Toolset v4 MSI Installer Definition -->
-<!-- Build with: wix build installer\vesper-engine.wxs -d Version=0.1.0 -o dist\vesper-engine-0.1.0-x64.msi -->
+<!-- Build with: wix build installer\vesper-engine.wxs -ext WixToolset.UI.wixext -loc installer\en-us.wxl -d Version=0.1.0 -o dist\vesper-engine-0.1.0-x64.msi -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
     Name="Vesper Engine"
@@ -10,6 +10,74 @@
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of Vesper Engine is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="Vesper.ico" SourceFile="installer\assets\vesper.ico" />
+    <Property Id="ARPPRODUCTICON" Value="Vesper.ico" />
+    <WixVariable Id="WixUIDialogBmp" Value="installer\assets\dialog.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="installer\assets\banner.bmp" />
+
+    <!-- Read the feature state after costing and migration. Silent installs bypass the UI. -->
+    <SetProperty Id="VesperStartup" Value="1" Sequence="ui" Before="WelcomeDlg"
+                 Condition="&amp;AutostartFeature = 3 OR (&amp;AutostartFeature = -1 AND !AutostartFeature = 3)" />
+    <UIRef Id="WixUI_Common" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+    <UI Id="VesperUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="10" Bold="yes" Red="24" Green="35" Blue="67" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="14" Bold="yes" Red="24" Green="35" Blue="67" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="UserExit" />
+
+      <!-- A single checkbox replaces the generic feature tree for our one optional feature. -->
+      <Dialog Id="VesperOptionsDlg" Width="370" Height="270" Title="!(loc.WelcomeDlg_Title)">
+        <Control Id="Banner" Type="Bitmap" X="0" Y="0" Width="370" Height="44" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="230" Height="15" Transparent="yes" Text="!(loc.OptionsHeading)" />
+        <Control Id="Subtitle" Type="Text" X="25" Y="23" Width="230" Height="16" Transparent="yes" Text="!(loc.OptionsSubtitle)" />
+        <Control Id="HeaderLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Contents" Type="Text" X="25" Y="61" Width="320" Height="16" Text="!(loc.OptionsContents)" />
+        <Control Id="Tools" Type="Text" X="25" Y="80" Width="320" Height="26" Text="!(loc.OptionsTools)" />
+        <Control Id="Location" Type="Text" X="25" Y="108" Width="320" Height="16" Text="!(loc.OptionsLocation)" />
+        <Control Id="Path" Type="Text" X="25" Y="127" Width="320" Height="30" NoPrefix="yes" Text="[INSTALLFOLDER]" />
+        <Control Id="Startup" Type="CheckBox" X="25" Y="165" Width="320" Height="16"
+                 Property="VesperStartup" CheckBoxValue="1" Text="!(loc.OptionsStartup)" />
+        <Control Id="StartupHelp" Type="Text" X="38" Y="185" Width="307" Height="36" Text="!(loc.OptionsStartupHelp)" />
+        <Control Id="FooterLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="WelcomeDlg" Condition="NOT Installed" />
+          <Publish Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
+          <Publish Event="AddLocal" Value="AutostartFeature" Condition="VesperStartup" />
+          <Publish Event="Remove" Value="AutostartFeature" Condition="NOT VesperStartup" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VesperOptionsDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="2" Condition="Installed AND PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="VesperOptionsDlg" Condition="NOT Installed OR WixUI_InstallMode = &quot;Change&quot;" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed AND NOT PATCH AND WixUI_InstallMode &lt;&gt; &quot;Change&quot;" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="Installed AND PATCH" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <!-- The stock buttons set WixUI_InstallMode at order 1. -->
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Event="NewDialog" Value="VesperOptionsDlg" Order="2" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2" />
+    </UI>
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">

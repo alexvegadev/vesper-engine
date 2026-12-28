@@ -222,7 +222,7 @@ Supported `kind` values: `"shader"`, `"video"`, `"web"`, and `"image"`. Pack any
 
 ## Packaging, Releases & Contributing
 
-Generate a portable Windows x64 archive, optional NSIS (`.exe`) and WiX v4 (`.msi`) installers (when `makensis` / `wix` are on `PATH`), and `dist/SHA256SUMS.txt`:
+The release script creates a portable Windows x64 archive and `dist/SHA256SUMS.txt`. It also builds the NSIS installer when `makensis` is on `PATH` and the MSI when `wix` is on `PATH`. For MSI builds, install the matching WiX v4 UI extension once with `wix extension add --global WixToolset.UI.wixext/4.0.5` (for WiX 4.0.5).
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File installer\package-release.ps1 -Version 0.1.0

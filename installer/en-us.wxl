@@ -1,0 +1,28 @@
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="en-us">
+  <String Id="WelcomeDlgTitle" Value="{\WixUI_Font_Bigger}Set up [ProductName]" />
+  <String Id="WelcomeDlgDescription" Value="Turn videos, web pages, and shaders into live wallpapers for each display.&#13;&#10;&#13;&#10;Setup will install version [ProductVersion] for this account." />
+  <String Id="OptionsHeading" Value="{\WixUI_Font_Title}Installation options" />
+  <String Id="OptionsSubtitle" Value="Choose how [ProductName] starts." />
+  <String Id="OptionsContents" Value="{\WixUI_Font_Title}Included with [ProductName]" />
+  <String Id="OptionsTools" Value="Control Center, wallpaper engine, and command-line tools" />
+  <String Id="OptionsLocation" Value="{\WixUI_Font_Title}Installation folder" />
+  <String Id="OptionsStartup" Value="&amp;Start [ProductName] with Windows" />
+  <String Id="OptionsStartupHelp" Value="Show your live wallpaper at sign-in without opening the Control Center." />
+
+  <String Id="VerifyReadyDlgInstallText" Value="Select Install to add [ProductName] [ProductVersion] to your Windows account.&#13;&#10;&#13;&#10;After setup, open [ProductName] from the Start menu to choose your wallpaper." />
+  <String Id="MaintenanceWelcomeDlgTitle" Value="{\WixUI_Font_Bigger}Manage [ProductName]" />
+  <String Id="MaintenanceWelcomeDlgDescription" Value="Change your startup preference, repair the installation, or remove [ProductName] from your account." />
+  <String Id="VerifyReadyDlgChangeText" Value="Select Change to save your startup preference." />
+  <String Id="VerifyReadyDlgRepairText" Value="Select Repair to restore missing or damaged [ProductName] files and shortcuts." />
+  <String Id="VerifyReadyDlgRemoveText" Value="Select Remove to uninstall [ProductName]. Your wallpaper library and settings will be kept." />
+  <String Id="ProgressDlgTextInstalling" Value="Installing [ProductName] for your Windows account." />
+
+  <String Id="ExitDialogTitle" Value="{\WixUI_Font_Bigger}Setup complete" />
+  <String Id="ExitDialogDescription" Value="Select Finish to close [ProductName] Setup." />
+  <String Id="UserExitTitle" Value="{\WixUI_Font_Bigger}Setup canceled" />
+  <String Id="UserExitDescription1" Value="Setup stopped before it finished. You can run [ProductName] Setup again at any time." />
+  <String Id="UserExitDescription2" Value="Select Finish to close setup." />
+  <String Id="FatalErrorTitle" Value="{\WixUI_Font_Bigger}Setup failed" />
+  <String Id="FatalErrorDescription1" Value="An error prevented [ProductName] Setup from finishing." />
+  <String Id="FatalErrorDescription2" Value="Select Finish to close setup, then try again." />
+</WixLocalization>

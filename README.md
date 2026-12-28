@@ -96,6 +96,12 @@ flowchart LR
 - **WebView2:** Microsoft Edge WebView2 Runtime (pre-installed on Windows 11) for HTML/WebGL wallpapers
 - **Build Toolchain:** Rust `1.85+` (Edition 2024) with the MSVC target (`x86_64-pc-windows-msvc`)
 
+### Video compatibility
+
+Vesper plays videos through Windows Media Foundation. If Windows can't decode a video such as an HEVC MP4, Vesper can use an optional FFmpeg build with `libx264`. Place `ffmpeg.exe` beside `vesper-daemon.exe` or on `PATH`.
+
+The first time a video needs conversion, Vesper shows its catalog preview while FFmpeg prepares an H.264 copy. The original stays untouched. Vesper reuses copies in `%LOCALAPPDATA%\vesper-engine\cache\video`. If no decoder or compatible copy is available and FFmpeg is missing, the preview stays visible. Files without a preview fall back to the default shader.
+
 ### Build from Source
 
 ```powershell

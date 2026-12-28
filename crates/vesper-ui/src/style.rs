@@ -62,9 +62,9 @@ impl AppThemeChoice {
             Self::VesperObsidian => Theme::custom(
                 "Vesper Obsidian".to_string(),
                 iced::theme::Palette {
-                    background: Color::from_rgb(0.039, 0.043, 0.067), // #0A0B11
+                    background: Color::from_rgb(0.051, 0.059, 0.086), // #0D0F16
                     text: Color::from_rgb(0.945, 0.955, 0.985),       // #F1F4FB
-                    primary: Color::from_rgb(0.125, 0.878, 0.690),    // #20E0B0
+                    primary: Color::from_rgb(0.267, 0.878, 0.749),    // #44E0BF
                     success: Color::from_rgb(0.204, 0.827, 0.600),    // #34D399
                     danger: Color::from_rgb(0.957, 0.349, 0.431),     // #F4596E
                 },
@@ -90,7 +90,7 @@ impl fmt::Display for AppThemeChoice {
 }
 
 /// Tonal surface layers computed from the active theme so dark themes have crisp layered depth.
-fn surface_rail(theme: &Theme) -> Color {
+pub fn surface_rail(theme: &Theme) -> Color {
     let ext = theme.extended_palette();
     let b = ext.background.base.color;
     if ext.is_dark {
@@ -136,9 +136,19 @@ fn surface_elevated(theme: &Theme) -> Color {
     }
 }
 
+pub fn accent_text(theme: &Theme) -> Color {
+    let p = theme.palette();
+    let button = mix(surface_card(theme), p.primary, 0.12);
+    if contrast(p.primary, button) < 4.5 {
+        mix(p.primary, p.text, 0.28)
+    } else {
+        p.primary
+    }
+}
+
 pub fn primary_text(theme: &Theme) -> iced::widget::text::Style {
     iced::widget::text::Style {
-        color: Some(theme.palette().primary),
+        color: Some(accent_text(theme)),
     }
 }
 
@@ -148,17 +158,50 @@ pub fn muted_text(theme: &Theme) -> iced::widget::text::Style {
     }
 }
 
+// Opaque mixes avoid renderer-dependent alpha blending on dark surfaces.
+fn mix(base: Color, tint: Color, amount: f32) -> Color {
+    Color::from_rgb(
+        base.r + (tint.r - base.r) * amount,
+        base.g + (tint.g - base.g) * amount,
+        base.b + (tint.b - base.b) * amount,
+    )
+}
+
+fn contrast(a: Color, b: Color) -> f32 {
+    let luminance = |color: Color| {
+        let [r, g, b, _] = color.into_linear();
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    a.max(b) / a.min(b)
+}
+
 pub fn muted_text_color(theme: &Theme) -> Color {
     let p = theme.palette();
-    Color { a: 0.58, ..p.text }
+    let secondary = mix(p.background, p.text, 0.73);
+    // Some themes already use subdued text. Keep it legible on tinted cards.
+    let active = mix(surface_card(theme), p.primary, 0.10);
+    if contrast(secondary, active) < 4.5 {
+        mix(secondary, p.text, 0.8)
+    } else {
+        secondary
+    }
 }
 
 pub fn subtle_border(theme: &Theme) -> Color {
-    let ext = theme.extended_palette();
-    if ext.is_dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.075)
-    } else {
-        Color::from_rgba(0.0, 0.0, 0.0, 0.09)
+    let p = theme.palette();
+    mix(p.background, p.text, 0.14)
+}
+
+pub const STAR: Color = Color::from_rgb(1.0, 0.81, 0.35);
+
+pub fn search_icon() -> text_input::Icon<Font> {
+    text_input::Icon {
+        font: Font::with_name("Segoe MDL2 Assets"),
+        code_point: '\u{e721}',
+        size: Some(14.0.into()),
+        spacing: 10.0,
+        side: text_input::Side::Left,
     }
 }
 
@@ -166,11 +209,7 @@ pub fn window_frame(maximized: bool) -> impl Fn(&Theme) -> container::Style {
     move |theme: &Theme| {
         let ext = theme.extended_palette();
         let radius = if maximized { 0.0 } else { 16.0 };
-        let border_color = if ext.is_dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.11)
-        } else {
-            subtle_border(theme)
-        };
+        let border_color = subtle_border(theme);
         container::Style {
             background: Some(Background::Color(ext.background.base.color)),
             text_color: Some(ext.background.base.text),
@@ -241,21 +280,72 @@ pub fn sidebar_surface(maximized: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-pub fn now_playing_card(theme: &Theme) -> container::Style {
-    let p = theme.palette();
-    let card_bg = surface_card(theme);
-    let grad = gradient::Linear::new(Radians(2.4))
-        .add_stop(0.0, Color { a: 0.14, ..p.primary })
-        .add_stop(0.55, card_bg)
-        .add_stop(1.0, card_bg);
+pub fn media_card(active: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let background = if active {
+            mix(surface_card(theme), theme.palette().primary, 0.10)
+        } else if theme.extended_palette().is_dark {
+            surface_card(theme)
+        } else {
+            surface_rail(theme)
+        };
+        container::Style {
+            background: Some(background.into()),
+            border: iced::border::rounded(12),
+            ..Default::default()
+        }
+    }
+}
+
+pub fn glass_label(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::from_rgba(0.025, 0.035, 0.065, 0.84).into()),
+        text_color: Some(Color::WHITE),
+        border: iced::border::rounded(20),
+        ..Default::default()
+    }
+}
+
+pub fn scene_scrim(_theme: &Theme) -> container::Style {
+    let grad = gradient::Linear::new(Radians(std::f32::consts::PI))
+        .add_stop(0.0, Color::from_rgba(0.01, 0.02, 0.04, 0.08))
+        .add_stop(1.0, Color::from_rgba(0.01, 0.02, 0.04, 0.95));
     container::Style {
         background: Some(Background::Gradient(iced::Gradient::Linear(grad))),
-        border: Border {
-            color: subtle_border(theme),
-            width: 1.0,
-            radius: Radius::new(14.0),
-        },
+        text_color: Some(Color::WHITE),
         ..Default::default()
+    }
+}
+
+pub fn apply_button(theme: &Theme, status: button::Status) -> button::Style {
+    let p = theme.palette();
+    match status {
+        button::Status::Hovered | button::Status::Pressed => primary_button(theme, status),
+        _ => button::Style {
+            background: Some(mix(surface_card(theme), p.primary, 0.12).into()),
+            text_color: accent_text(theme),
+            border: iced::border::rounded(8),
+            ..Default::default()
+        },
+    }
+}
+
+pub fn import_picker(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let button = primary_button(
+        theme,
+        match status {
+            pick_list::Status::Active => button::Status::Active,
+            _ => button::Status::Hovered,
+        },
+    );
+    pick_list::Style {
+        text_color: button.text_color,
+        placeholder_color: button.text_color,
+        handle_color: button.text_color,
+        background: button
+            .background
+            .unwrap_or_else(|| theme.palette().primary.into()),
+        border: button.border,
     }
 }
 
@@ -268,7 +358,10 @@ pub fn card(highlighted: bool) -> impl Fn(&Theme) -> container::Style {
             surface_card(theme)
         };
         let border_color = if highlighted {
-            Color { a: 0.72, ..p.primary }
+            Color {
+                a: 0.72,
+                ..p.primary
+            }
         } else {
             subtle_border(theme)
         };
@@ -278,7 +371,7 @@ pub fn card(highlighted: bool) -> impl Fn(&Theme) -> container::Style {
             border: Border {
                 color: border_color,
                 width: if highlighted { 1.4 } else { 1.0 },
-                radius: Radius::new(16.0),
+                radius: Radius::new(12.0),
             },
             ..Default::default()
         }
@@ -318,7 +411,10 @@ pub fn hud_shell(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(bg)),
         border: Border {
-            color: Color { a: 0.55, ..p.primary },
+            color: Color {
+                a: 0.55,
+                ..p.primary
+            },
             width: 1.4,
             radius: Radius::new(20.0),
         },
@@ -331,45 +427,47 @@ pub fn hud_shell(theme: &Theme) -> container::Style {
     }
 }
 
-/// Soft translucent pill for status indicators and counters.
-pub fn pill(color: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(Color { a: 0.14, ..color })),
-        border: Border {
-            color: Color { a: 0.36, ..color },
-            width: 1.0,
-            radius: Radius::new(999.0),
-        },
-        ..Default::default()
-    }
+pub enum Badge {
+    Accent,
+    Neutral,
+    Warning,
 }
 
-/// High-contrast dark-glass pill designed to float crisply over real wallpaper photos.
-pub fn glass_pill(accent: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.035, 0.042, 0.068, 0.78))),
-        border: Border {
-            color: Color { a: 0.42, ..accent },
-            width: 1.0,
-            radius: Radius::new(999.0),
-        },
-        ..Default::default()
+pub fn badge(kind: Badge) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let color = match kind {
+            Badge::Accent => accent_text(theme),
+            Badge::Neutral => muted_text_color(theme),
+            Badge::Warning if theme.extended_palette().is_dark => STAR,
+            Badge::Warning => mix(STAR, theme.palette().text, 0.55),
+        };
+        container::Style {
+            background: Some(mix(surface_card(theme), color, 0.10).into()),
+            text_color: Some(color),
+            border: iced::border::rounded(8),
+            ..Default::default()
+        }
     }
 }
 
 pub fn count_badge(active: bool) -> impl Fn(&Theme) -> container::Style {
-    move |theme: &Theme| {
+    move |theme| {
         let p = theme.palette();
         container::Style {
-            background: Some(Background::Color(if active {
-                Color { a: 0.22, ..p.primary }
+            background: Some(
+                if active {
+                    mix(surface_rail(theme), p.primary, 0.22)
+                } else {
+                    surface_elevated(theme)
+                }
+                .into(),
+            ),
+            text_color: Some(if active {
+                accent_text(theme)
             } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
-            })),
-            border: Border {
-                radius: Radius::new(999.0),
-                ..Default::default()
-            },
+                muted_text_color(theme)
+            }),
+            border: iced::border::rounded(8),
             ..Default::default()
         }
     }
@@ -426,7 +524,13 @@ pub fn window_close_button(theme: &Theme, status: button::Status) -> button::Sty
     let p = theme.palette();
     let (bg, fg) = match status {
         button::Status::Hovered => (p.danger, Color::WHITE),
-        button::Status::Pressed => (Color { a: 0.78, ..p.danger }, Color::WHITE),
+        button::Status::Pressed => (
+            Color {
+                a: 0.78,
+                ..p.danger
+            },
+            Color::WHITE,
+        ),
         _ => (Color::TRANSPARENT, muted_text_color(theme)),
     };
     button::Style {
@@ -441,56 +545,42 @@ pub fn window_close_button(theme: &Theme, status: button::Status) -> button::Sty
 }
 
 pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme: &Theme, status| {
+    move |theme, status| {
         let p = theme.palette();
         let bg = if active {
-            Color { a: 0.14, ..p.primary }
-        } else if matches!(status, button::Status::Hovered) {
+            mix(surface_rail(theme), p.primary, 0.14)
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
             surface_card(theme)
         } else {
             Color::TRANSPARENT
         };
-
         button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: if active { p.primary } else { p.text },
-            border: Border {
-                color: if active {
-                    Color { a: 0.34, ..p.primary }
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: 1.0,
-                radius: Radius::new(11.0),
+            background: Some(bg.into()),
+            text_color: if active {
+                accent_text(theme)
+            } else {
+                mix(p.background, p.text, 0.82)
             },
+            border: iced::border::rounded(9),
             ..Default::default()
         }
     }
 }
 
 pub fn segment_chip(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme: &Theme, status| {
+    move |theme, status| {
         let p = theme.palette();
-        let (bg, text_color, border_color) = if active {
-            (
-                Color { a: 0.18, ..p.primary },
-                p.primary,
-                Color { a: 0.45, ..p.primary },
-            )
-        } else if matches!(status, button::Status::Hovered) {
-            (surface_elevated(theme), p.text, subtle_border(theme))
+        let (bg, text_color) = if active {
+            (mix(p.background, p.primary, 0.14), accent_text(theme))
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            (surface_elevated(theme), p.text)
         } else {
-            (surface_card(theme), muted_text_color(theme), subtle_border(theme))
+            (Color::TRANSPARENT, muted_text_color(theme))
         };
-
         button::Style {
-            background: Some(Background::Color(bg)),
+            background: Some(bg.into()),
             text_color,
-            border: Border {
-                color: border_color,
-                width: 1.0,
-                radius: Radius::new(999.0),
-            },
+            border: iced::border::rounded(8),
             ..Default::default()
         }
     }
@@ -507,7 +597,7 @@ pub fn glass_icon_button(theme: &Theme, status: button::Status) -> button::Style
         background: Some(Background::Color(bg)),
         text_color: p.text,
         border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+            color: Color::TRANSPARENT,
             width: 1.0,
             radius: Radius::new(999.0),
         },
@@ -536,7 +626,7 @@ pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: Radius::new(10.0),
+            radius: Radius::new(8.0),
         },
         ..Default::default()
     }
@@ -546,7 +636,7 @@ pub fn subtle_button(theme: &Theme, status: button::Status) -> button::Style {
     let p = theme.palette();
     let bg = match status {
         button::Status::Hovered => surface_elevated(theme),
-        button::Status::Pressed => surface_card(theme),
+        button::Status::Pressed => surface_rail(theme),
         _ => surface_card(theme),
     };
     button::Style {
@@ -555,7 +645,7 @@ pub fn subtle_button(theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: subtle_border(theme),
             width: 1.0,
-            radius: Radius::new(10.0),
+            radius: Radius::new(8.0),
         },
         ..Default::default()
     }
@@ -564,17 +654,29 @@ pub fn subtle_button(theme: &Theme, status: button::Status) -> button::Style {
 pub fn danger_subtle_button(theme: &Theme, status: button::Status) -> button::Style {
     let p = theme.palette();
     let bg = match status {
-        button::Status::Hovered => Color { a: 0.22, ..p.danger },
-        button::Status::Pressed => Color { a: 0.30, ..p.danger },
-        _ => Color { a: 0.10, ..p.danger },
+        button::Status::Hovered => Color {
+            a: 0.22,
+            ..p.danger
+        },
+        button::Status::Pressed => Color {
+            a: 0.30,
+            ..p.danger
+        },
+        _ => Color {
+            a: 0.10,
+            ..p.danger
+        },
     };
     button::Style {
         background: Some(Background::Color(bg)),
         text_color: p.danger,
         border: Border {
-            color: Color { a: 0.34, ..p.danger },
+            color: Color {
+                a: 0.34,
+                ..p.danger
+            },
             width: 1.0,
-            radius: Radius::new(10.0),
+            radius: Radius::new(8.0),
         },
         ..Default::default()
     }
@@ -584,7 +686,7 @@ pub fn hud_row_button(selected: bool) -> impl Fn(&Theme, button::Status) -> butt
     move |theme: &Theme, status| {
         let p = theme.palette();
         let bg = if selected {
-            Color { a: 0.16, ..p.primary }
+            mix(p.background, p.primary, 0.14)
         } else if matches!(status, button::Status::Hovered) {
             surface_card(theme)
         } else {
@@ -595,12 +697,12 @@ pub fn hud_row_button(selected: bool) -> impl Fn(&Theme, button::Status) -> butt
             text_color: p.text,
             border: Border {
                 color: if selected {
-                    Color { a: 0.50, ..p.primary }
+                    mix(p.background, p.primary, 0.45)
                 } else {
                     Color::TRANSPARENT
                 },
                 width: 1.0,
-                radius: Radius::new(12.0),
+                radius: Radius::new(9.0),
             },
             ..Default::default()
         }
@@ -611,7 +713,10 @@ pub fn search_input(theme: &Theme, status: text_input::Status) -> text_input::St
     let p = theme.palette();
     let border_color = match status {
         text_input::Status::Focused => p.primary,
-        text_input::Status::Hovered => Color { a: 0.45, ..p.primary },
+        text_input::Status::Hovered => Color {
+            a: 0.45,
+            ..p.primary
+        },
         _ => subtle_border(theme),
     };
     text_input::Style {
@@ -619,12 +724,15 @@ pub fn search_input(theme: &Theme, status: text_input::Status) -> text_input::St
         border: Border {
             color: border_color,
             width: 1.2,
-            radius: Radius::new(12.0),
+            radius: Radius::new(9.0),
         },
         icon: muted_text_color(theme),
         placeholder: muted_text_color(theme),
         value: p.text,
-        selection: Color { a: 0.35, ..p.primary },
+        selection: Color {
+            a: 0.35,
+            ..p.primary
+        },
     }
 }
 
@@ -687,6 +795,21 @@ pub fn clean_toggler(theme: &Theme, status: toggler::Status) -> toggler::Style {
     }
 }
 
+pub fn menu(theme: &Theme) -> iced::overlay::menu::Style {
+    let palette = theme.palette();
+    iced::overlay::menu::Style {
+        background: surface_card(theme).into(),
+        text_color: palette.text,
+        selected_text_color: accent_text(theme),
+        selected_background: mix(surface_card(theme), palette.primary, 0.14).into(),
+        border: Border {
+            color: subtle_border(theme),
+            width: 1.,
+            radius: 8.into(),
+        },
+    }
+}
+
 pub fn clean_pick_list(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
     let p = theme.palette();
     let border_color = match status {
@@ -701,7 +824,7 @@ pub fn clean_pick_list(theme: &Theme, status: pick_list::Status) -> pick_list::S
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: Radius::new(10.0),
+            radius: Radius::new(8.0),
         },
     }
 }
@@ -718,8 +841,43 @@ pub fn clean_progress_bar(theme: &Theme) -> progress_bar::Style {
     }
 }
 
+pub fn vertical_scroll() -> scrollable::Direction {
+    scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(5).scroller_width(5))
+}
+
 pub fn thin_scrollable(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let mut base = scrollable::default(theme, status);
-    base.container = container::Style::default();
+    base.vertical_rail.background = None;
+    base.vertical_rail.scroller.border = iced::border::rounded(6);
+    if matches!(status, scrollable::Status::Active) {
+        base.vertical_rail.scroller.color =
+            mix(theme.palette().background, theme.palette().text, 0.23);
+    }
     base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_labels_remain_legible_in_every_theme() {
+        for choice in AppThemeChoice::ALL {
+            let theme = choice.to_theme();
+            for active in [false, true] {
+                let Some(Background::Color(bg)) = media_card(active)(&theme).background else {
+                    panic!("Expected a solid card background");
+                };
+                assert!(
+                    contrast(muted_text_color(&theme), bg) >= 4.5,
+                    "{choice} subtitle"
+                );
+            }
+            let apply = apply_button(&theme, button::Status::Active);
+            let Some(Background::Color(bg)) = apply.background else {
+                panic!("Expected a solid button background");
+            };
+            assert!(contrast(apply.text_color, bg) >= 4.5, "{choice} action");
+        }
+    }
 }

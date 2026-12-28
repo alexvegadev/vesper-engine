@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use iced::keyboard::key::Named;
 use iced::mouse;
 use iced::widget::{
-    Space, button, canvas, column, container, image as iced_image, mouse_area, row, stack, text,
+    Space, button, column, container, image as iced_image, mouse_area, row, stack, text,
     text_input, tooltip,
 };
 use iced::{
@@ -34,7 +34,7 @@ use crate::screens::discover::{DiscoverSource, entry_thumb_key};
 use crate::single_instance;
 use crate::style::{self, AppThemeChoice};
 use crate::thumbs::{self, DecodedThumb};
-use crate::widgets::{IconColor, IconKind, icon};
+use crate::widgets::{IconColor, IconKind, icon, preview, rounded_top};
 use crate::win32_chrome::{ResizeEdge, begin_edge_resize};
 
 const HUD_WIDTH: f32 = 640.0;
@@ -150,8 +150,6 @@ pub struct VesperApp {
     app_icon_handle: iced_image::Handle,
     windows: BTreeMap<window::Id, WindowKind>,
     library: LocalLibrary,
-    card_preview_caches: HashMap<String, canvas::Cache>,
-    hud_preview_caches: HashMap<String, canvas::Cache>,
     local_thumbs: HashMap<String, iced_image::Handle>,
     local_thumbs_pending: HashSet<String>,
     catalog_thumbs: HashMap<String, iced_image::Handle>,
@@ -162,6 +160,7 @@ pub struct VesperApp {
     local_startup: StartupStatus,
     last_message: String,
     daemon_online: bool,
+    connecting: bool,
 
     // UI state
     main_maximized: bool,
@@ -217,9 +216,7 @@ impl VesperApp {
             app_icon_handle,
             windows: BTreeMap::new(),
             library,
-            card_preview_caches: HashMap::new(),
-            hud_preview_caches: HashMap::new(),
-            local_thumbs: HashMap::new(),
+            local_thumbs: thumbs::builtin_thumbnails(),
             local_thumbs_pending: HashSet::new(),
             catalog_thumbs: HashMap::new(),
             catalog_thumbs_order: VecDeque::new(),
@@ -227,8 +224,9 @@ impl VesperApp {
             thumb_semaphore: Arc::new(Semaphore::new(6)),
             status: None,
             local_startup,
-            last_message: "Connecting to vesper-daemon...".into(),
+            last_message: String::new(),
             daemon_online: false,
+            connecting: true,
             main_maximized: false,
             last_titlebar_press: None,
             theme_choice: AppThemeChoice::VesperObsidian,
@@ -258,7 +256,6 @@ impl VesperApp {
             update_checking: false,
             update_installing: false,
         };
-        app.sync_preview_caches();
 
         let startup_update_task = Task::perform(
             async move {
@@ -335,13 +332,6 @@ impl VesperApp {
         Subscription::batch(subs)
     }
 
-    fn sync_preview_caches(&mut self) {
-        for item in &self.library.items {
-            self.card_preview_caches.entry(item.id.clone()).or_default();
-            self.hud_preview_caches.entry(item.id.clone()).or_default();
-        }
-    }
-
     fn load_missing_local_thumbs_task(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         for item in &self.library.items {
@@ -368,7 +358,11 @@ impl VesperApp {
     }
 
     fn spawn_catalog_thumb_tasks(&mut self, entries: &[CatalogEntry]) -> Task<Message> {
-        let Some(client) = self.catalog_client.clone().or_else(|| CatalogClient::new().ok()) else {
+        let Some(client) = self
+            .catalog_client
+            .clone()
+            .or_else(|| CatalogClient::new().ok())
+        else {
             return Task::none();
         };
         let mut tasks = Vec::new();
@@ -377,8 +371,7 @@ impl VesperApp {
                 continue;
             }
             let key = entry_thumb_key(entry);
-            if self.catalog_thumbs.contains_key(&key)
-                || self.catalog_thumbs_pending.contains(&key)
+            if self.catalog_thumbs.contains_key(&key) || self.catalog_thumbs_pending.contains(&key)
             {
                 continue;
             }
@@ -396,12 +389,6 @@ impl VesperApp {
             ));
         }
         Task::batch(tasks)
-    }
-
-    fn clear_active_preview_caches(&mut self) {
-        for cache in self.card_preview_caches.values_mut() {
-            cache.clear();
-        }
     }
 
     fn main_window_id(&self) -> Option<window::Id> {
@@ -438,7 +425,6 @@ impl VesperApp {
         self.catalog_thumbs.clear();
         self.catalog_thumbs_order.clear();
         self.catalog_thumbs_pending.clear();
-        self.clear_active_preview_caches();
     }
 
     fn open_main_window_task(&mut self) -> Task<Message> {
@@ -576,7 +562,10 @@ impl VesperApp {
             Message::WindowOpened(id, kind) => {
                 self.windows.insert(id, kind);
                 if kind == WindowKind::QuickSwitcherHud {
-                    return Task::batch([window::gain_focus(id), text_input::focus(hud_input_id())]);
+                    return Task::batch([
+                        window::gain_focus(id),
+                        text_input::focus(hud_input_id()),
+                    ]);
                 }
                 Task::none()
             }
@@ -586,7 +575,9 @@ impl VesperApp {
                     if self.exit_after_command {
                         return window::close(id);
                     }
-                    info!("all UI windows closed; exiting vesper-ui (vesper-daemon remains in tray)");
+                    info!(
+                        "all UI windows closed; exiting vesper-ui (vesper-daemon remains in tray)"
+                    );
                     return iced::exit();
                 }
                 if kind == Some(WindowKind::Main) {
@@ -668,17 +659,14 @@ impl VesperApp {
             },
             Message::RefreshStatus => self.fetch_status_task(),
             Message::StatusReceived(result) => {
+                self.connecting = false;
                 match result {
                     Ok(Response::Status(status)) => {
                         let was_online = self.daemon_online;
-                        let assignments_changed = self
-                            .status
-                            .as_ref()
-                            .is_none_or(|prev| prev.assignments != status.assignments);
                         self.daemon_online = true;
                         self.auto_start_attempted = true;
                         if !was_online {
-                            self.last_message = "Connected to vesper-daemon".into();
+                            self.last_message.clear();
                         }
                         if !self.fps_dragging {
                             self.fps_slider = status.target_fps;
@@ -688,13 +676,11 @@ impl VesperApp {
                         }
                         self.local_startup = status.startup.clone();
                         self.status = Some(status);
-                        if assignments_changed {
-                            self.clear_active_preview_caches();
-                        }
                     }
                     Ok(_) => {}
                     Err(err) => {
                         self.daemon_online = false;
+                        self.status = None;
                         if !self.no_auto_daemon && !self.auto_start_attempted {
                             self.auto_start_attempted = true;
                             info!("vesper-daemon offline on UI launch; starting it automatically");
@@ -723,7 +709,9 @@ impl VesperApp {
             }
             Message::SelectTab(tab) => {
                 self.active_tab = tab;
-                if tab == NavTab::Discover && self.catalog_entries.is_empty() && !self.catalog_loading
+                if tab == NavTab::Discover
+                    && self.catalog_entries.is_empty()
+                    && !self.catalog_loading
                 {
                     return self.update(Message::CatalogFetch);
                 }
@@ -761,8 +749,6 @@ impl VesperApp {
             }
             Message::RemoveItem(id) => {
                 if self.library.remove_item(&id) {
-                    self.card_preview_caches.remove(&id);
-                    self.hud_preview_caches.remove(&id);
                     self.local_thumbs.remove(&id);
                     self.last_message = "Removed wallpaper from library".into();
                     return self.save_library_task();
@@ -789,7 +775,6 @@ impl VesperApp {
                     }
                 }
                 if added > 0 {
-                    self.sync_preview_caches();
                     self.last_message = format!("Added {added} video(s) to library");
                     return self.save_library_task();
                 }
@@ -809,7 +794,6 @@ impl VesperApp {
                 if let Some(dir) = folder {
                     let count = self.library.scan_folder(&dir, self.video_fit);
                     if count > 0 {
-                        self.sync_preview_caches();
                         self.last_message =
                             format!("Imported {count} video(s) from {}", dir.display());
                         return self.save_library_task();
@@ -833,7 +817,6 @@ impl VesperApp {
             Message::WebFilePicked(file) => {
                 if let Some(path) = file {
                     if let Some(item) = self.library.add_web_file(&path) {
-                        self.sync_preview_caches();
                         self.last_message = format!("Added web wallpaper '{}'", item.title);
                         return self.save_library_task();
                     }
@@ -858,7 +841,8 @@ impl VesperApp {
             }),
             Message::StartDaemon => match spawn_daemon_process(&self.pipe_name) {
                 Ok(()) => {
-                    self.last_message = "Starting vesper-daemon...".into();
+                    self.connecting = true;
+                    self.last_message.clear();
                     let ipc = self.ipc_client.clone();
                     Task::perform(
                         async move {
@@ -968,8 +952,7 @@ impl VesperApp {
                     Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
-                                vesper_host::set_startup_enabled(enabled)
-                                    .map_err(|e| e.to_string())
+                                vesper_host::set_startup_enabled(enabled).map_err(|e| e.to_string())
                             })
                             .await
                             .map_err(|e| format!("startup worker panicked: {e}"))?
@@ -1126,7 +1109,6 @@ impl VesperApp {
                 match res {
                     Ok((pkg, accent)) => {
                         let item = self.library.upsert_package(&pkg, accent);
-                        self.sync_preview_caches();
                         self.last_message = format!("Installed & applied '{}'", item.title);
                         let target = self.selected_target.clone();
                         let pkg_dir = pkg.root_dir.to_string_lossy().to_string();
@@ -1223,18 +1205,16 @@ impl VesperApp {
                             .map_err(|e| e.to_string())?;
 
                         // Stop running daemon so files aren't locked during upgrade.
-                        let was_daemon_running =
-                            ipc.send_request(Request::Shutdown).await.is_ok();
+                        let was_daemon_running = ipc.send_request(Request::Shutdown).await.is_ok();
                         if was_daemon_running {
                             tokio::time::sleep(Duration::from_millis(350)).await;
                         }
 
-                        let outcome = tokio::task::spawn_blocking(move || {
-                            apply_verified_update(&verified)
-                        })
-                        .await
-                        .map_err(|e| format!("updater worker panicked: {e}"))?
-                        .map_err(|e| e.to_string())?;
+                        let outcome =
+                            tokio::task::spawn_blocking(move || apply_verified_update(&verified))
+                                .await
+                                .map_err(|e| format!("updater worker panicked: {e}"))?
+                                .map_err(|e| e.to_string())?;
 
                         if matches!(outcome, UpdateApplyOutcome::PortableReplaced { .. })
                             && was_daemon_running
@@ -1270,7 +1250,7 @@ impl VesperApp {
             Message::HudQueryChanged(q) => {
                 self.hud_query = q;
                 self.hud_selected = 0;
-                Task::none()
+                screens::hud::reveal(0, 0)
             }
             Message::HudSelectIndex(idx) => {
                 self.hud_selected = idx;
@@ -1306,17 +1286,16 @@ impl VesperApp {
                 let count = self.hud_items().len();
                 match key {
                     keyboard::Key::Named(Named::Escape) => self.close_hud_task(),
-                    keyboard::Key::Named(Named::ArrowDown) => {
-                        if count > 0 {
-                            self.hud_selected = (self.hud_selected + 1) % count;
-                        }
-                        Task::none()
-                    }
-                    keyboard::Key::Named(Named::ArrowUp) => {
-                        if count > 0 {
-                            self.hud_selected = (self.hud_selected + count - 1) % count;
-                        }
-                        Task::none()
+                    keyboard::Key::Named(direction @ (Named::ArrowDown | Named::ArrowUp))
+                        if count > 0 =>
+                    {
+                        let step = if direction == Named::ArrowDown {
+                            1
+                        } else {
+                            count - 1
+                        };
+                        self.hud_selected = (self.hud_selected + step) % count;
+                        screens::hud::reveal(self.hud_selected, count)
                     }
                     keyboard::Key::Named(Named::Enter) => self.update(Message::HudApplySelected),
                     keyboard::Key::Named(Named::Tab) => {
@@ -1343,7 +1322,6 @@ impl VesperApp {
                 let items = self.hud_items();
                 screens::hud::view(
                     &items,
-                    &self.hud_preview_caches,
                     &self.local_thumbs,
                     &self.hud_query,
                     self.hud_selected,
@@ -1376,9 +1354,7 @@ impl VesperApp {
             NavTab::Library => screens::library::view(
                 &self.library,
                 self.status.as_ref(),
-                &self.card_preview_caches,
                 &self.local_thumbs,
-                false,
                 self.filter,
                 &self.search_query,
                 &self.selected_target,
@@ -1386,9 +1362,7 @@ impl VesperApp {
             NavTab::Favorites => screens::library::view(
                 &self.library,
                 self.status.as_ref(),
-                &self.card_preview_caches,
                 &self.local_thumbs,
-                true,
                 LibraryFilter::Favorites,
                 &self.search_query,
                 &self.selected_target,
@@ -1402,8 +1376,11 @@ impl VesperApp {
                 self.catalog_loading,
                 self.catalog_downloading_id.as_deref(),
                 self.catalog_error.as_deref(),
+                screens::library::display_picker(self.status.as_ref(), &self.selected_target),
             ),
-            NavTab::Monitors => screens::monitors::view(self.status.as_ref(), &self.selected_target),
+            NavTab::Monitors => {
+                screens::monitors::view(self.status.as_ref(), &self.selected_target, &self.library)
+            }
             NavTab::Settings => screens::settings::view(
                 self.status.as_ref(),
                 startup_status,
@@ -1424,7 +1401,7 @@ impl VesperApp {
         let content = container(screen)
             .padding(Padding {
                 top: 18.0,
-                right: 24.0,
+                right: 14.0,
                 bottom: 18.0,
                 left: 24.0,
             })
@@ -1448,109 +1425,96 @@ impl VesperApp {
     }
 
     fn view_titlebar(&self) -> Element<'_, Message> {
-        let (badge_text, badge_color) = if !self.daemon_online {
-            ("OFFLINE".to_string(), Color::from_rgb(0.96, 0.35, 0.43))
-        } else if let Some(s) = &self.status {
-            if s.paused {
-                let reasons: Vec<String> =
-                    s.pause_reasons.iter().map(ToString::to_string).collect();
-                (
-                    format!("PAUSED - {}", reasons.join(", ")),
-                    Color::from_rgb(0.96, 0.72, 0.28),
-                )
-            } else {
-                (
-                    format!("LIVE - {:.0} FPS - {}", s.measured_fps, s.gpu_backend),
-                    Color::from_rgb(0.14, 0.88, 0.70),
-                )
-            }
-        } else {
-            ("CONNECTING".to_string(), Color::from_rgb(0.55, 0.44, 0.96))
+        let (state, detail) = match self.status.as_ref() {
+            Some(s) if s.paused => (
+                "Paused".to_owned(),
+                s.pause_reasons
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            Some(s) => (
+                format!("Live  ·  {:.0} FPS  ·  {}", s.measured_fps, s.gpu_backend),
+                format!("{}  ·  {}", s.gpu_adapter, s.topology),
+            ),
+            None if self.connecting => (
+                "Connecting…".to_owned(),
+                "Waiting for the wallpaper engine".to_owned(),
+            ),
+            None => (
+                "Offline".to_owned(),
+                "Start the daemon to control playback".to_owned(),
+            ),
         };
 
-        let gpu_hint = self
-            .status
-            .as_ref()
-            .map(|s| format!("{} | {}", s.gpu_adapter, s.topology))
-            .unwrap_or_else(|| "Windows Desktop Live Engine".into());
+        let status = tooltip(
+            row![
+                container(Space::new(8, 8)).style(move |theme: &Theme| {
+                    let p = theme.palette();
+                    let color = match self.status.as_ref() {
+                        None if self.connecting => style::muted_text_color(theme),
+                        None => p.danger,
+                        Some(s) if s.paused => style::STAR,
+                        _ => p.success,
+                    };
+                    style::swatch_box(color)(theme)
+                }),
+                text(state)
+                    .size(12)
+                    .font(style::font_semibold())
+                    .style(style::muted_text),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            container(text(detail).size(12))
+                .padding([6, 10])
+                .style(style::tooltip_box),
+            tooltip::Position::Bottom,
+        );
 
-        let update_pill: Option<Element<'_, Message>> =
-            self.available_update.as_ref().filter(|u| u.update_available).map(|u| {
-                button(
-                    text(format!("Update v{}", u.latest_version))
-                        .size(10)
-                        .font(style::font_bold()),
-                )
-                .padding(Padding::from([4, 10]))
-                .style(style::primary_button)
-                .on_press(Message::SelectTab(NavTab::Settings))
-                .into()
-            });
-
-        let mut header_row = row![
+        let mut header = row![
             iced_image(self.app_icon_handle.clone())
-                .width(Length::Fixed(22.0))
-                .height(Length::Fixed(22.0)),
-            text("VESPER").size(13).font(style::font_bold()),
-            Space::with_width(8),
-            container(
-                row![
-                    icon(IconKind::Dot, 8.0, IconColor::Custom(badge_color)),
-                    text(badge_text)
-                        .size(10)
-                        .font(style::font_bold())
-                        .color(badge_color),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-            )
-            .padding(Padding::from([4, 10]))
-            .style(style::pill(badge_color)),
-            Space::with_width(6),
-            text(gpu_hint).size(11).style(style::muted_text),
-            Space::with_width(Length::Fill),
+                .width(26)
+                .height(26),
+            text("Vesper Engine").size(16).font(style::font_semibold()),
+            Space::with_width(18),
         ]
-        .spacing(8)
+        .spacing(10)
         .align_y(Alignment::Center)
-        .padding(Padding::from([0, 16]))
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        if let Some(pill) = update_pill {
-            header_row = header_row.push(pill);
+        .height(Length::Fill)
+        .padding([0, 18])
+        .width(Length::Fill);
+        if !self.last_message.is_empty() {
+            header = header.push(tooltip(
+                crate::widgets::single_line(self.last_message.as_str(), 12., style::UI_FONT, true),
+                container(text(&self.last_message).size(12))
+                    .max_width(440)
+                    .padding([6, 10])
+                    .style(style::tooltip_box),
+                tooltip::Position::Bottom,
+            ));
+        } else {
+            header = header.push(Space::with_width(Length::Fill));
         }
-
-        // Draggable brand + live status telemetry zone
-        let drag_zone = mouse_area(header_row)
+        let drag_zone = mouse_area(header)
             .on_press(Message::DragWindow)
             .on_right_press(Message::ShowSystemMenu);
 
-        let playback_controls: Element<'_, Message> = if self.daemon_online {
-            let paused = self.status.as_ref().is_some_and(|s| s.paused);
-            row![
-                button(text("Next").size(11).font(style::font_medium()))
-                    .padding(Padding::from([5, 11]))
-                    .style(style::subtle_button)
-                    .on_press(Message::NextWallpaper),
+        let update = self
+            .available_update
+            .as_ref()
+            .filter(|u| u.update_available)
+            .map(|u| {
                 button(
-                    text(if paused { "Resume" } else { "Pause" })
-                        .size(11)
-                        .font(style::font_semibold())
+                    text(format!("Update v{}", u.latest_version))
+                        .size(12)
+                        .font(style::font_semibold()),
                 )
-                .padding(Padding::from([5, 12]))
+                .padding([5, 10])
                 .style(style::primary_button)
-                .on_press(Message::TogglePause),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            button(text("Start Daemon").size(11).font(style::font_semibold()))
-                .padding(Padding::from([5, 12]))
-                .style(style::primary_button)
-                .on_press(Message::StartDaemon)
-                .into()
-        };
+                .on_press(Message::SelectTab(NavTab::Settings))
+            });
 
         let win_controls = row![
             tooltip(
@@ -1576,9 +1540,16 @@ impl VesperApp {
                 .padding(Padding::from([8, 11]))
                 .style(style::window_control_button)
                 .on_press(Message::ToggleMaximizeWindow),
-                container(text(if self.main_maximized { "Restore" } else { "Maximize" }).size(11))
-                    .padding(Padding::from([4, 8]))
-                    .style(style::tooltip_box),
+                container(
+                    text(if self.main_maximized {
+                        "Restore"
+                    } else {
+                        "Maximize"
+                    })
+                    .size(11)
+                )
+                .padding(Padding::from([4, 8]))
+                .style(style::tooltip_box),
                 tooltip::Position::Bottom,
             ),
             tooltip(
@@ -1594,8 +1565,8 @@ impl VesperApp {
                     })
                     .size(11),
                 )
-                    .padding(Padding::from([4, 8]))
-                    .style(style::tooltip_box),
+                .padding(Padding::from([4, 8]))
+                .style(style::tooltip_box),
                 tooltip::Position::Bottom,
             ),
         ]
@@ -1605,8 +1576,10 @@ impl VesperApp {
         container(
             row![
                 drag_zone,
-                playback_controls,
+                row![].push_maybe(update),
                 Space::with_width(14),
+                status,
+                Space::with_width(22),
                 win_controls,
                 Space::with_width(10),
             ]
@@ -1708,20 +1681,21 @@ impl VesperApp {
                 IconColor::Muted
             };
             let mut inner = row![
-                icon(ic, 15.0, icon_col),
-                text(label).size(13).font(if active {
+                icon(ic, 18.0, icon_col),
+                text(label).size(14).font(if active {
                     style::font_semibold()
                 } else {
                     style::font_medium()
                 }),
                 Space::with_width(Length::Fill),
             ]
-            .spacing(10)
+            .spacing(11)
+            .height(Length::Fill)
             .align_y(Alignment::Center);
 
             if let Some(n) = count {
                 inner = inner.push(
-                    container(text(n.to_string()).size(10).font(style::font_semibold()))
+                    container(text(n.to_string()).size(11).font(style::font_semibold()))
                         .padding(Padding::from([2, 7]))
                         .style(style::count_badge(active)),
                 );
@@ -1729,103 +1703,187 @@ impl VesperApp {
 
             button(inner)
                 .width(Length::Fill)
-                .padding(Padding::from([10, 12]))
+                .padding(Padding::from([0, 12]))
+                .height(40)
                 .style(style::nav_button(active))
                 .on_press(Message::SelectTab(tab))
         };
 
+        let section = |name: &'static str| {
+            container(
+                text(name)
+                    .size(11)
+                    .font(style::font_semibold())
+                    .style(style::muted_text),
+            )
+            .padding([2, 12])
+        };
         let nav = column![
-            text("EXPLORE")
-                .size(10)
-                .font(style::font_bold())
-                .style(style::muted_text),
-            nav_btn(IconKind::Grid, "Library", Some(total_count), NavTab::Library),
-            nav_btn(IconKind::StarOutline, "Favorites", Some(fav_count), NavTab::Favorites),
+            section("COLLECTION"),
+            nav_btn(
+                IconKind::Grid,
+                "Library",
+                Some(total_count),
+                NavTab::Library
+            ),
+            nav_btn(
+                IconKind::StarOutline,
+                "Favorites",
+                Some(fav_count),
+                NavTab::Favorites
+            ),
             nav_btn(IconKind::Compass, "Discover", None, NavTab::Discover),
             Space::with_height(10),
-            text("SYSTEM")
-                .size(10)
-                .font(style::font_bold())
-                .style(style::muted_text),
-            nav_btn(IconKind::Monitor, "Displays", Some(mon_count), NavTab::Monitors),
+            section("SYSTEM"),
+            nav_btn(
+                IconKind::Monitor,
+                "Displays",
+                self.status.as_ref().map(|_| mon_count),
+                NavTab::Monitors
+            ),
             nav_btn(IconKind::Sliders, "Settings", None, NavTab::Settings),
         ]
-        .spacing(5);
+        .spacing(4);
 
-        // Now Playing / Active Wallpaper status mini-card
-        let active_name = self
-            .status
-            .as_ref()
-            .and_then(|s| s.assignments.first())
-            .map(|a| a.source.label())
-            .unwrap_or_else(|| "No active wallpaper".into());
-        let accent_rgb = self
-            .status
-            .as_ref()
-            .map(|s| s.palette.accent_rgb)
-            .unwrap_or([32, 224, 176]);
-        let accent_col = Color::from_rgb8(accent_rgb[0], accent_rgb[1], accent_rgb[2]);
-
-        let now_playing = container(
-            column![
-                row![
-                    container(Space::new(10, 10)).style(style::swatch_box(accent_col)),
-                    text("ACTIVE SCENE")
-                        .size(10)
-                        .font(style::font_bold())
-                        .style(style::muted_text),
-                ]
-                .spacing(7)
-                .align_y(Alignment::Center),
-                text(active_name).size(12).font(style::font_semibold()),
-                Space::with_height(4),
-                button(
-                    row![
-                        text("Quick Switcher").size(11).font(style::font_semibold()),
-                        Space::with_width(Length::Fill),
-                        text(hotkey_label).size(10).style(style::muted_text),
-                    ]
-                    .align_y(Alignment::Center)
-                )
-                .width(Length::Fill)
-                .padding(Padding::from([7, 10]))
-                .style(style::subtle_button)
-                .on_press(Message::ToggleHud),
+        let switcher = button(
+            row![
+                text("Quick Switcher").size(12).font(style::font_semibold()),
+                Space::with_width(Length::Fill),
+                text(hotkey_label)
+                    .size(11)
+                    .style(style::muted_text)
+                    .wrapping(text::Wrapping::None),
             ]
-            .spacing(6),
+            .spacing(6)
+            .align_y(Alignment::Center),
         )
-        .padding(12)
         .width(Length::Fill)
-        .style(style::now_playing_card);
-
-        let footer = column![
-            text(&self.last_message).size(11).style(style::muted_text),
-            button(text("Close Window").size(11).font(style::font_medium()))
-                .width(Length::Fill)
-                .padding(Padding::from([7, 10]))
-                .style(style::subtle_button)
-                .on_press(Message::CloseMainWindow),
-        ]
-        .spacing(8);
+        .padding([10, 9])
+        .style(style::subtle_button)
+        .on_press(Message::ToggleHud);
 
         container(
             column![
                 nav,
                 Space::with_height(Length::Fill),
-                now_playing,
-                footer,
+                self.playback(),
+                switcher
             ]
-            .spacing(12)
-            .padding(Padding {
-                top: 14.0,
-                right: 12.0,
-                bottom: 14.0,
-                left: 12.0,
-            }),
+            .spacing(10)
+            .padding([16, 12]),
         )
-        .width(Length::Fixed(236.0))
+        .width(212)
         .height(Length::Fill)
         .style(style::sidebar_surface(self.main_maximized))
         .into()
+    }
+
+    fn playback(&self) -> Element<'_, Message> {
+        let Some(status) = &self.status else {
+            if self.connecting {
+                return Space::new(0, 0).into();
+            }
+            return container(
+                column![
+                    text("Playback offline")
+                        .size(14)
+                        .font(style::font_semibold()),
+                    text("Start the daemon to apply wallpapers.")
+                        .size(12)
+                        .style(style::muted_text),
+                    button(text("Start daemon").size(13).font(style::font_semibold()))
+                        .padding([7, 12])
+                        .style(style::apply_button)
+                        .on_press(Message::StartDaemon),
+                ]
+                .spacing(9),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(style::card(false))
+            .into();
+        };
+
+        let mut assignments = crate::library::target_assignments(status, &self.selected_target);
+        let assignment = assignments.next();
+        let is_mixed =
+            assignment.is_some_and(|first| assignments.any(|a| a.source != first.source));
+        let item = assignment.and_then(|a| {
+            self.library
+                .items
+                .iter()
+                .find(|i| i.matches_source(&a.source))
+        });
+        let name = item
+            .map(|i| i.title.clone())
+            .or_else(|| assignment.map(|a| a.source.label()))
+            .unwrap_or_else(|| "No wallpaper".into());
+
+        let mut panel = column![];
+        let caption = container(crate::widgets::single_line(
+            name,
+            14.,
+            style::font_semibold(),
+            false,
+        ))
+        .width(Length::Fill);
+        if let Some(item) = item {
+            let media = preview(item, self.local_thumbs.get(&item.id), Length::Fill, 88.);
+            let overlay = container(caption)
+                .padding(10)
+                .align_bottom(88)
+                .style(style::scene_scrim);
+            panel = panel.push(rounded_top(stack![media, overlay].into(), 88., true));
+        } else {
+            panel = panel.push(caption.padding([8, 10]));
+        }
+        let control = |kind, label: &'static str, message| {
+            tooltip(
+                button(icon(kind, 16., IconColor::Text))
+                    .padding(7)
+                    .style(style::window_control_button)
+                    .on_press(message),
+                container(text(label).size(12))
+                    .padding([5, 9])
+                    .style(style::tooltip_box),
+                tooltip::Position::Top,
+            )
+        };
+        let (symbol, label) = if status.paused {
+            (IconKind::Play, "Resume")
+        } else {
+            (IconKind::Pause, "Pause")
+        };
+        let controls = row![
+            container(Space::new(8, 8)).style(style::swatch_box(Color::from_rgb8(
+                status.palette.accent_rgb[0],
+                status.palette.accent_rgb[1],
+                status.palette.accent_rgb[2]
+            ))),
+            text(if status.paused {
+                "Paused".to_string()
+            } else if is_mixed {
+                assignment
+                    .and_then(|a| status.monitors.iter().position(|m| m.id == a.monitor_id))
+                    .map(|idx| format!("Display {}", idx + 1))
+                    .unwrap_or_else(|| "Now playing".into())
+            } else if assignment.is_none() {
+                "Idle".into()
+            } else {
+                "Now playing".into()
+            })
+            .size(12)
+            .style(style::muted_text),
+            Space::with_width(Length::Fill),
+            control(symbol, label, Message::TogglePause),
+            control(IconKind::Next, "Next wallpaper", Message::NextWallpaper),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center)
+        .padding([5, 9]);
+        container(panel.push(controls))
+            .width(Length::Fill)
+            .style(style::media_card(false))
+            .into()
     }
 }

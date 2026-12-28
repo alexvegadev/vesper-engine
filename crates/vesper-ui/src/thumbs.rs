@@ -7,6 +7,37 @@ use image::imageops::FilterType;
 use tracing::debug;
 use vesper_catalog::CatalogClient;
 
+/// Still frames rendered from vesper-render's built-in WGSL with sample audio.
+/// Store the compressed bytes in the binary and let iced reuse each image handle.
+pub fn builtin_thumbnails() -> std::collections::HashMap<String, iced::widget::image::Handle> {
+    [
+        (
+            "shader:vesper-aurora",
+            include_bytes!("../res/previews/aurora.jpg").as_slice(),
+        ),
+        (
+            "shader:vesper-waves",
+            include_bytes!("../res/previews/waves.jpg").as_slice(),
+        ),
+        (
+            "shader:vesper-dusk",
+            include_bytes!("../res/previews/dusk.jpg").as_slice(),
+        ),
+        (
+            "shader:vesper-spectrum",
+            include_bytes!("../res/previews/spectrum.jpg").as_slice(),
+        ),
+    ]
+    .into_iter()
+    .map(|(id, bytes)| {
+        (
+            id.to_owned(),
+            iced::widget::image::Handle::from_bytes(bytes),
+        )
+    })
+    .collect()
+}
+
 /// Target thumbnail dimensions for 16:9 gallery cards (440×248 ≈ 436 KB RGBA in memory,
 /// ~18 KB as a cached resized JPEG on disk).
 pub const THUMB_WIDTH: u32 = 440;
@@ -38,11 +69,7 @@ fn sanitize_cache_key(key: &str) -> String {
             out.push('_');
         }
     }
-    if out.is_empty() {
-        "thumb".into()
-    } else {
-        out
-    }
+    if out.is_empty() { "thumb".into() } else { out }
 }
 
 /// Fetch a remote preview URL (with pre-resized JPEG disk cache) and decode to 16:9 RGBA on a
@@ -143,7 +170,12 @@ fn encode_resized_jpeg(thumb: &DecodedThumb) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(24 * 1024);
     let mut encoder = JpegEncoder::new_with_quality(&mut out, 82);
     encoder
-        .encode(&rgb, thumb.width, thumb.height, image::ExtendedColorType::Rgb8)
+        .encode(
+            &rgb,
+            thumb.width,
+            thumb.height,
+            image::ExtendedColorType::Rgb8,
+        )
         .ok()?;
     Some(out)
 }
@@ -182,6 +214,19 @@ fn prune_disk_cache(dir: &Path, max_bytes: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_builtin_has_a_decodable_widescreen_preview() {
+        let thumbnails = builtin_thumbnails();
+        for item in crate::library::LocalLibrary::default().items {
+            let Some(iced::widget::image::Handle::Bytes(_, bytes)) = thumbnails.get(&item.id)
+            else {
+                panic!("Missing preview for {}", item.id);
+            };
+            let preview = image::load_from_memory(bytes).expect("valid embedded preview");
+            assert_eq!(preview.width() * 9, preview.height() * 16);
+        }
+    }
 
     #[test]
     fn decodes_and_resizes_png_to_exact_thumbnail_dimensions() {

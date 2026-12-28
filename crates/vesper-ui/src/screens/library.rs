@@ -1,393 +1,356 @@
 use std::collections::HashMap;
+use std::fmt;
 
 use iced::widget::{
-    Column, Row, Space, button, canvas, column, container, image as iced_image, responsive, row,
-    scrollable, stack, text, text_input, tooltip,
+    Space, button, column, container, image, pick_list, responsive, row, stack, text, tooltip,
 };
-use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
-use vesper_protocol::{DaemonStatus, TargetMonitor};
+use iced::{Alignment, Color, Element, Length};
+use vesper_protocol::{DaemonStatus, TargetMonitor, WallpaperSource};
 
-use crate::app::Message;
+use super::gallery;
+use crate::app::{Message, NavTab};
 use crate::library::{LibraryFilter, LibraryItem, LocalLibrary};
 use crate::style;
-use crate::widgets::{IconColor, IconKind, PreviewArtwork, PreviewBanner, icon};
+use crate::widgets::{IconColor, IconKind, icon, preview, rounded_top};
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, PartialEq)]
+enum Import {
+    Video,
+    Web,
+    Folder,
+}
+
+impl fmt::Display for Import {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Video => "Video files…",
+            Self::Web => "Web page…",
+            Self::Folder => "Scan folder…",
+        })
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct DisplayOption {
+    label: String,
+    target: TargetMonitor,
+}
+
+impl fmt::Display for DisplayOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+pub(crate) fn display_picker(
+    status: Option<&DaemonStatus>,
+    target: &TargetMonitor,
+) -> Element<'static, Message> {
+    let mut options = vec![DisplayOption {
+        label: "All displays".into(),
+        target: TargetMonitor::All,
+    }];
+    if let Some(status) = status {
+        for (i, monitor) in status.monitors.iter().enumerate() {
+            let suffix = if monitor.is_primary { " (primary)" } else { "" };
+            options.push(DisplayOption {
+                label: format!("Display {}{suffix}", i + 1),
+                target: TargetMonitor::Id(monitor.id.clone()),
+            });
+        }
+    }
+    let selected = options
+        .iter()
+        .find(|entry| &entry.target == target)
+        .cloned();
+    row![
+        icon(IconKind::Monitor, 18.0, IconColor::Muted),
+        pick_list(options, selected, |choice| Message::SelectTargetMonitor(
+            choice.target
+        ))
+        .placeholder("Unavailable")
+        .style(style::clean_pick_list)
+        .menu_style(style::menu)
+        .text_size(13)
+        .padding([9, 12]),
+    ]
+    .spacing(9)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 pub fn view<'a>(
     library: &'a LocalLibrary,
     status: Option<&'a DaemonStatus>,
-    preview_caches: &'a HashMap<String, canvas::Cache>,
-    local_thumbs: &'a HashMap<String, iced_image::Handle>,
-    favorites_only: bool,
+    local_thumbs: &'a HashMap<String, image::Handle>,
     filter: LibraryFilter,
     search_query: &'a str,
     selected_target: &'a TargetMonitor,
 ) -> Element<'a, Message> {
-    let effective_filter = if favorites_only {
-        LibraryFilter::Favorites
+    let favorites_only = filter == LibraryFilter::Favorites;
+    let items = library.filtered(filter, search_query, false);
+    let heading = if favorites_only {
+        "Favorites"
     } else {
-        filter
+        "Library"
     };
+    let import = pick_list(
+        [Import::Video, Import::Web, Import::Folder],
+        None::<Import>,
+        |action| match action {
+            Import::Video => Message::PickVideoFile,
+            Import::Web => Message::PickWebFile,
+            Import::Folder => Message::PickVideoFolder,
+        },
+    )
+    .placeholder("+  Add wallpaper")
+    .font(style::font_semibold())
+    .width(158)
+    .padding([9, 14])
+    .text_size(13)
+    .style(style::import_picker)
+    .menu_style(style::menu);
 
-    let items = library.filtered(effective_filter, search_query, false);
-
-    let add_video_btn = tooltip(
-        button(text("+ Video").size(12).font(style::font_semibold()))
-            .padding(Padding::from([8, 14]))
-            .style(style::primary_button)
-            .on_press(Message::PickVideoFile),
-        container(text("Import local MP4, WebM, MKV, or MOV videos").size(11))
-            .padding(Padding::from([5, 9]))
-            .style(style::tooltip_box),
-        tooltip::Position::Bottom,
-    );
-
-    let add_web_btn = tooltip(
-        button(text("+ Web").size(12).font(style::font_medium()))
-            .padding(Padding::from([8, 13]))
-            .style(style::subtle_button)
-            .on_press(Message::PickWebFile),
-        container(text("Import an interactive local HTML / WebGL wallpaper").size(11))
-            .padding(Padding::from([5, 9]))
-            .style(style::tooltip_box),
-        tooltip::Position::Bottom,
-    );
-
-    let scan_folder_btn = tooltip(
-        button(text("Scan Folder").size(12).font(style::font_medium()))
-            .padding(Padding::from([8, 13]))
-            .style(style::subtle_button)
-            .on_press(Message::PickVideoFolder),
-        container(text("Scan a directory and import all video wallpapers").size(11))
-            .padding(Padding::from([5, 9]))
-            .style(style::tooltip_box),
-        tooltip::Position::Bottom,
-    );
-
-    let hero = row![
-        column![
-            text(if favorites_only { "Favorites" } else { "Library" })
-                .size(22)
-                .font(style::font_bold()),
-            text(if favorites_only {
-                "Your pinned shaders, live videos, and downloaded artwork"
-            } else {
-                "Local shaders, hardware-decoded videos, interactive web scenes, and downloaded packages"
-            })
-            .size(12)
-            .style(style::muted_text),
-        ]
-        .spacing(2),
+    let header = row![
+        text(heading).size(28).font(style::font_bold()),
         Space::with_width(Length::Fill),
-        row![add_video_btn, add_web_btn, scan_folder_btn]
-            .spacing(8)
-            .align_y(Alignment::Center),
+        display_picker(status, selected_target),
+        import,
     ]
-    .align_y(Alignment::Center);
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .height(38)
+    .padding(iced::Padding::ZERO.right(10));
 
-    let search = text_input("Filter library by name, shader, or filename...", search_query)
-        .id(text_input::Id::new("vesper-library-search"))
-        .on_input(Message::SearchChanged)
-        .padding(Padding::from([10, 14]))
-        .size(13)
-        .style(style::search_input)
-        .width(Length::Fill);
-
-    let filter_bar: Element<'a, Message> = if favorites_only {
-        row![
-            container(
-                text(format!("{} starred", items.len()))
-                    .size(11)
-                    .font(style::font_medium())
-                    .style(style::muted_text)
-            )
-            .padding(Padding::from([5, 10]))
-            .style(style::count_badge(false)),
-            Space::with_width(Length::Fill),
-            view_target_monitor_chips(status, selected_target),
-        ]
-        .align_y(Alignment::Center)
+    let filters: Element<'a, Message> = if favorites_only {
+        let count = items.len();
+        text(format!(
+            "{count} {}",
+            if count == 1 {
+                "wallpaper"
+            } else {
+                "wallpapers"
+            }
+        ))
+        .size(14)
+        .style(style::muted_text)
         .into()
     } else {
-        let chip = |label: &'static str, f: LibraryFilter| {
-            button(
-                text(label).size(12).font(if filter == f {
-                    style::font_semibold()
-                } else {
-                    style::font_medium()
-                }),
-            )
-            .padding(Padding::from([6, 13]))
-            .style(style::segment_chip(filter == f))
-            .on_press(Message::FilterChanged(f))
-        };
-
-        row![
-            chip("All", LibraryFilter::All),
-            chip("Shaders", LibraryFilter::Shaders),
-            chip("Videos", LibraryFilter::Videos),
-            chip("Images", LibraryFilter::Images),
-            chip("Web", LibraryFilter::Web),
-            Space::with_width(Length::Fill),
-            view_target_monitor_chips(status, selected_target),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into()
+        let mut tabs = row![].spacing(4).align_y(Alignment::Center);
+        for (label, category) in [
+            ("All", LibraryFilter::All),
+            ("Shaders", LibraryFilter::Shaders),
+            ("Videos", LibraryFilter::Videos),
+            ("Images", LibraryFilter::Images),
+            ("Web", LibraryFilter::Web),
+        ] {
+            tabs = tabs.push(
+                button(text(label).size(13).font(style::font_semibold()))
+                    .padding([8, 12])
+                    .style(style::segment_chip(filter == category))
+                    .on_press(Message::FilterChanged(category)),
+            );
+        }
+        tabs.into()
     };
 
-    let toolbar = column![hero, search, filter_bar].spacing(12);
+    let toolbar = row![
+        filters,
+        Space::with_width(Length::Fill),
+        container(gallery::search(
+            "vesper-library-search",
+            if favorites_only {
+                "Search favorites"
+            } else {
+                "Search wallpapers"
+            },
+            search_query,
+            Message::SearchChanged,
+            None,
+        ))
+        .width(248),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .height(36)
+    .padding(iced::Padding::ZERO.right(10));
 
     let body: Element<'a, Message> = if items.is_empty() {
+        let (symbol, title, hint, action, label) = if !search_query.is_empty() {
+            (
+                IconKind::Grid,
+                "No matching wallpapers",
+                "Try a different name or clear your search.",
+                Message::SearchChanged(String::new()),
+                "Clear search",
+            )
+        } else if favorites_only {
+            (
+                IconKind::StarOutline,
+                "No favorites yet",
+                "Select the star on a wallpaper to save it here.",
+                Message::SelectTab(NavTab::Library),
+                "Browse library",
+            )
+        } else {
+            (
+                IconKind::Compass,
+                "No wallpapers in this category",
+                "Add a local wallpaper or explore the online catalog.",
+                Message::SelectTab(NavTab::Discover),
+                "Discover wallpapers",
+            )
+        };
         container(
             column![
-                text(if favorites_only {
-                    "No Favorites Yet"
-                } else {
-                    "No Matching Wallpapers"
-                })
-                .size(17)
-                .font(style::font_semibold()),
-                text(if favorites_only {
-                    "Click the star icon on any wallpaper card to pin it here."
-                } else {
-                    "Import local videos/HTML scenes or grab live wallpapers from Discover."
-                })
-                .size(12)
-                .style(style::muted_text),
+                icon(symbol, 32.0, IconColor::Primary),
+                text(title).size(19).font(style::font_semibold()),
+                text(hint).size(13).style(style::muted_text),
+                button(text(label).size(13).font(style::font_semibold()))
+                    .padding([9, 16])
+                    .style(style::subtle_button)
+                    .on_press(action),
             ]
-            .spacing(6)
+            .spacing(12)
             .align_x(Alignment::Center),
         )
-        .width(Length::Fill)
-        .padding(56)
-        .center_x(Length::Fill)
+        .center(Length::Fill)
         .into()
     } else {
         responsive(move |bounds| {
-            let cols = if bounds.width >= 960.0 {
-                3
-            } else if bounds.width >= 560.0 {
-                2
-            } else {
-                1
-            };
-
-            let mut grid = Column::new().spacing(16).width(Length::Fill);
-            for chunk in items.chunks(cols) {
-                let mut r = Row::new().spacing(16).width(Length::Fill);
-                for item in chunk {
-                    r = r.push(view_card(item, status, preview_caches, local_thumbs));
-                }
-                for _ in chunk.len()..cols {
-                    r = r.push(Space::with_width(Length::Fill));
-                }
-                grid = grid.push(r);
-            }
-
-            scrollable(grid.padding(Padding {
-                top: 2.0,
-                right: 10.0,
-                bottom: 24.0,
-                left: 0.0,
+            gallery::scroll(gallery::grid(items.len(), bounds, |i, height| {
+                view_card(items[i], status, selected_target, local_thumbs, height)
             }))
-            .style(style::thin_scrollable)
-            .height(Length::Fill)
-            .into()
         })
         .into()
     };
 
-    column![toolbar, body]
-        .spacing(16)
+    column![header, toolbar, body]
+        .spacing(18)
         .height(Length::Fill)
         .into()
 }
 
-fn view_target_monitor_chips<'a>(
-    status: Option<&'a DaemonStatus>,
-    selected_target: &'a TargetMonitor,
-) -> Element<'a, Message> {
-    let mut r = row![text("Target").size(11).font(style::font_medium()).style(style::muted_text)]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-    r = r.push(
-        button(text("All").size(11).font(style::font_medium()))
-            .padding(Padding::from([5, 10]))
-            .style(style::segment_chip(*selected_target == TargetMonitor::All))
-            .on_press(Message::SelectTargetMonitor(TargetMonitor::All)),
-    );
-
-    if let Some(s) = status {
-        for (idx, m) in s.monitors.iter().enumerate() {
-            let target = TargetMonitor::Id(m.id.clone());
-            let active = *selected_target == target;
-            let label = if m.is_primary {
-                format!("Display {} (Primary)", idx + 1)
-            } else {
-                format!("Display {}", idx + 1)
-            };
-            r = r.push(
-                button(text(label).size(11).font(style::font_medium()))
-                    .padding(Padding::from([5, 10]))
-                    .style(style::segment_chip(active))
-                    .on_press(Message::SelectTargetMonitor(target)),
-            );
-        }
-    }
-
-    r.into()
-}
-
-fn truncate_chars(s: &str, max: usize) -> String {
-    let mut chars = s.chars();
-    let taken: String = chars.by_ref().take(max).collect();
-    if chars.next().is_some() {
-        format!("{taken}...")
-    } else {
-        taken
-    }
-}
-
 fn view_card<'a>(
     item: &'a LibraryItem,
-    status: Option<&'a DaemonStatus>,
-    preview_caches: &'a HashMap<String, canvas::Cache>,
-    local_thumbs: &'a HashMap<String, iced_image::Handle>,
+    status: Option<&DaemonStatus>,
+    target: &TargetMonitor,
+    local_thumbs: &HashMap<String, image::Handle>,
+    height: f32,
 ) -> Element<'a, Message> {
-    const PREVIEW_H: f32 = 158.0;
-
-    let is_active = status
-        .is_some_and(|s| s.assignments.iter().any(|a| a.source == item.source));
-
-    let media_surface: Element<'a, Message> = if let Some(handle) = local_thumbs.get(&item.id) {
-        container(
-            iced_image(handle.clone())
-                .content_fit(ContentFit::Cover)
-                .width(Length::Fill)
-                .height(Length::Fixed(PREVIEW_H)),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(PREVIEW_H))
-        .clip(true)
-        .into()
-    } else if let Some(cache) = preview_caches.get(&item.id) {
-        let artwork = PreviewArtwork::from_source(&item.source, item.accent_rgb);
-        canvas(PreviewBanner::new(artwork, is_active, cache))
-            .width(Length::Fill)
-            .height(Length::Fixed(PREVIEW_H))
-            .into()
-    } else {
-        Space::new(Length::Fill, Length::Fixed(PREVIEW_H)).into()
-    };
-
-    let badge_color = if item.is_video() {
-        Color::from_rgb(0.64, 0.48, 1.0)
-    } else if item.is_web() {
-        Color::from_rgb(0.28, 0.72, 0.99)
-    } else if item.is_image() {
-        Color::from_rgb(0.96, 0.68, 0.24)
-    } else {
-        Color::from_rgb(0.16, 0.88, 0.70)
-    };
-
-    let top_badges = row![
-        container(
-            text(item.kind_badge())
-                .size(10)
-                .font(style::font_bold())
-                .color(badge_color)
-        )
-        .padding(Padding::from([3, 9]))
-        .style(style::glass_pill(badge_color)),
-        Space::with_width(Length::Fill),
+    let active_count = status.map_or(0, |s| {
+        crate::library::target_assignments(s, target)
+            .filter(|a| item.matches_source(&a.source))
+            .count()
+    });
+    let is_active = active_count > 0;
+    let partial =
+        *target == TargetMonitor::All && status.is_some_and(|s| active_count < s.monitors.len());
+    let media = preview(item, local_thumbs.get(&item.id), Length::Fill, height);
+    let favorite = tooltip(
         button(icon(
             if item.favorite {
                 IconKind::StarFilled
             } else {
                 IconKind::StarOutline
             },
-            14.0,
-            if item.favorite {
-                IconColor::Custom(Color::from_rgb(0.98, 0.78, 0.28))
+            17.0,
+            IconColor::Custom(if item.favorite {
+                style::STAR
             } else {
-                IconColor::Custom(Color::from_rgba(1.0, 1.0, 1.0, 0.85))
-            },
+                Color::WHITE
+            }),
         ))
-        .padding(Padding::from([6, 8]))
+        .padding(7)
         .style(style::glass_icon_button)
         .on_press(Message::ToggleFavorite(item.id.clone())),
-    ]
-    .padding(10)
-    .align_y(Alignment::Center);
-
-    let bottom_overlay = row![
-        if is_active {
-            let active_col = Color::from_rgb(0.20, 0.94, 0.76);
+        container(
+            text(if item.favorite {
+                "Remove from favorites"
+            } else {
+                "Add to favorites"
+            })
+            .size(12),
+        )
+        .padding([5, 9])
+        .style(style::tooltip_box),
+        tooltip::Position::Left,
+    );
+    let mut overlay = row![].padding(12).align_y(Alignment::Center);
+    if is_active {
+        let label = if partial {
+            format!(
+                "Active on {active_count} {}",
+                if active_count == 1 {
+                    "display"
+                } else {
+                    "displays"
+                }
+            )
+        } else {
+            "Active".into()
+        };
+        overlay = overlay.push(
             container(
                 row![
-                    icon(IconKind::Dot, 8.0, IconColor::Custom(active_col)),
-                    text("ACTIVE")
-                        .size(10)
-                        .font(style::font_bold())
-                        .color(active_col),
+                    icon(IconKind::Dot, 9.0, IconColor::Primary),
+                    text(label)
+                        .size(12)
+                        .font(style::font_semibold())
+                        .color(Color::WHITE),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
-            .padding(Padding::from([4, 9]))
-            .style(style::glass_pill(Color::from_rgb(0.16, 0.88, 0.70)))
-        } else {
-            container(Space::new(0, 0))
-        },
-        Space::with_width(Length::Fill),
-    ]
-    .padding(10);
-
-    let preview_layer = stack![
-        media_surface,
-        column![top_badges, Space::with_height(Length::Fill), bottom_overlay]
-            .height(Length::Fixed(PREVIEW_H)),
-    ];
-
-    let mut actions = row![].spacing(8).align_y(Alignment::Center);
-    if !item.builtin {
-        actions = actions.push(
-            button(text("Remove").size(11).font(style::font_medium()))
-                .padding(Padding::from([6, 10]))
-                .style(style::danger_subtle_button)
-                .on_press(Message::RemoveItem(item.id.clone())),
+            .padding([5, 10])
+            .style(style::glass_label),
         );
     }
-    actions = actions.push(Space::with_width(Length::Fill));
+    let banner = stack![
+        rounded_top(media, height, false),
+        overlay.push(Space::with_width(Length::Fill)).push(favorite)
+    ];
+
+    let mut actions = row![].spacing(6).align_y(Alignment::Center);
+    if !item.builtin {
+        actions = actions.push(tooltip(
+            button(icon(IconKind::Trash, 16., IconColor::Muted))
+                .padding(8)
+                .style(style::window_control_button)
+                .on_press(Message::RemoveItem(item.id.clone())),
+            container(text("Remove from library").size(12))
+                .padding([5, 9])
+                .style(style::tooltip_box),
+            tooltip::Position::Top,
+        ));
+    }
     actions = actions.push(
         button(
-            text(if is_active { "Re-Apply" } else { "Apply" })
-                .size(12)
-                .font(style::font_semibold()),
+            text(if is_active && !partial {
+                "Reapply"
+            } else {
+                "Apply"
+            })
+            .size(13)
+            .font(style::font_semibold()),
         )
-        .padding(Padding::from([7, 16]))
-        .style(style::primary_button)
+        .padding([7, 16])
+        .style(style::apply_button)
         .on_press(Message::ApplyItem(item.id.clone())),
     );
-
-    let details = column![
-        text(truncate_chars(&item.title, 36))
-            .size(14)
-            .font(style::font_semibold()),
-        text(truncate_chars(&item.subtitle, 54))
-            .size(11)
-            .style(style::muted_text),
-        Space::with_height(6),
-        actions,
-    ]
-    .spacing(3)
-    .padding(Padding::from([12, 14]));
-
-    container(column![preview_layer, details])
+    let subtitle = match &item.source {
+        WallpaperSource::Shader { id } => match id.as_str() {
+            "vesper-aurora" => "Shader  ·  Northern lights",
+            "vesper-waves" => "Shader  ·  Light ribbons",
+            "vesper-dusk" => "Shader  ·  Twilight hills",
+            "vesper-spectrum" => "Shader  ·  Audio visualizer",
+            _ => item.kind_badge(),
+        },
+        _ => item.kind_badge(),
+    };
+    let footer = gallery::details(&item.title, subtitle, &item.subtitle, actions);
+    container(column![banner, footer])
         .width(Length::Fill)
-        .clip(true)
-        .style(style::card(is_active))
+        .style(style::media_card(is_active))
         .into()
 }

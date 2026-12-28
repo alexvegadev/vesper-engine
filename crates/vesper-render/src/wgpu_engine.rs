@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
@@ -411,8 +412,11 @@ impl WgpuShaderBackend {
     /// dirty static `Image` draws). Returns `false` when all displays are settled static images
     /// or native WebView2 surfaces so the daemon idles with near-zero CPU/GPU load.
     pub fn needs_continuous_frame_pacing(&self) -> bool {
-        self.surfaces.iter().any(|s| match s.source {
-            WallpaperSource::Shader { .. } | WallpaperSource::Video { .. } => true,
+        self.surfaces.iter().any(|s| match &s.source {
+            WallpaperSource::Shader { .. } => true,
+            WallpaperSource::Video { path, .. } => {
+                s.dirty_frames > 0 || self.videos.get(path).is_some_and(|v| !v.player.failed())
+            }
             WallpaperSource::Image { .. } => s.dirty_frames > 0,
             WallpaperSource::Web { .. } => false,
         })
@@ -910,7 +914,7 @@ impl WgpuShaderBackend {
     }
 
     fn ensure_video_stream(&mut self, path: &str, muted: bool) -> Result<(), RenderError> {
-        if let Some(stream) = self.videos.get_mut(path) {
+        if let Some(stream) = self.videos.get_mut(path).filter(|s| !s.player.failed()) {
             stream.player.set_muted(muted);
             stream.player.set_volume(self.volume);
             if self.paused {
@@ -940,26 +944,39 @@ impl WgpuShaderBackend {
         if self.paused {
             player.pause();
         }
-        let (texture, texture_bind_group) = create_textured_quad_resources(
-            &self.device,
-            &self.video_texture_bgl,
-            &self.video_sampler,
-            1,
-            1,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
-        );
+        // Catalog downloads include a poster next to assets/wallpaper.mp4. Keep it
+        // visible until the first real frame, including during a codec conversion.
+        let poster = player.path().with_file_name("preview.jpg");
+        let preview = poster
+            .parent()
+            .filter(|dir| dir.ends_with("assets"))
+            .and_then(|_| self.load_image_texture(&poster).ok());
+        let has_frame = preview.is_some();
+        let (texture, texture_bind_group) = if let Some(image) = preview {
+            self.latest_video_accent = Some(image.accent_rgb);
+            (image._texture, image.texture_bind_group)
+        } else {
+            create_textured_quad_resources(
+                &self.device,
+                &self.video_texture_bgl,
+                &self.video_sampler,
+                1,
+                1,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+            )
+        };
 
         self.videos.insert(
             path.to_string(),
             SharedVideoStream {
                 player,
-                width: 1,
-                height: 1,
+                width: texture.width(),
+                height: texture.height(),
                 texture,
                 texture_bind_group,
                 dx12_fence: None,
                 zero_copy_active: false,
-                has_frame: false,
+                has_frame,
                 frame_generation: 0,
             },
         );
@@ -972,10 +989,22 @@ impl WgpuShaderBackend {
             return Ok(());
         }
 
-        let decoded = image::open(path).map_err(|err| RenderError::ImageLoad {
-            path: path.to_string(),
-            reason: err.to_string(),
-        })?;
+        let image = self.load_image_texture(Path::new(path))?;
+        self.latest_video_accent = Some(image.accent_rgb);
+        self.images.insert(path.to_string(), image);
+        Ok(())
+    }
+
+    fn load_image_texture(&self, path: &Path) -> Result<SharedImageTexture, RenderError> {
+        // Catalog thumbnails can be WebP even though the saved name ends in .jpg.
+        let decoded = image::ImageReader::open(path)
+            .and_then(|reader| reader.with_guessed_format())
+            .map_err(image::ImageError::IoError)
+            .and_then(|reader| reader.decode())
+            .map_err(|err| RenderError::ImageLoad {
+                path: path.display().to_string(),
+                reason: err.to_string(),
+            })?;
         let rgba = decoded.to_rgba8();
         let (width, height) = rgba.dimensions();
         let rgba_raw = rgba.into_raw();
@@ -1011,18 +1040,13 @@ impl WgpuShaderBackend {
             },
         );
 
-        self.latest_video_accent = Some(accent_rgb);
-        self.images.insert(
-            path.to_string(),
-            SharedImageTexture {
-                width,
-                height,
-                _texture: texture,
-                texture_bind_group,
-                accent_rgb,
-            },
-        );
-        Ok(())
+        Ok(SharedImageTexture {
+            width,
+            height,
+            _texture: texture,
+            texture_bind_group,
+            accent_rgb,
+        })
     }
 
     fn prune_unused_videos(&mut self) {
@@ -1059,8 +1083,11 @@ impl WgpuShaderBackend {
         let is_dx12 = self.adapter.get_info().backend == wgpu::Backend::Dx12;
 
         for (path, stream) in &mut self.videos {
+            if stream.player.failed() {
+                continue;
+            }
             // Fast path: zero-copy D3D11VA -> DX12 shared NT-handle texture + GPU fence wait.
-            if is_dx12 {
+            if is_dx12 && stream.player.can_share_frames() {
                 let want_palette = sample_palette && sampled_accent.is_none();
                 match stream.player.poll_frame_zero_copy(want_palette, |pixels, row_pitch| {
                     sampled_accent = Some(extract_dominant_accent_bgra_strided(
@@ -1123,6 +1150,7 @@ impl WgpuShaderBackend {
                         }
                     }
                     Ok(None) => continue,
+                    Err(_) if stream.player.failed() => continue,
                     Err(err) => {
                         debug!(
                             path = %path,
@@ -1139,7 +1167,10 @@ impl WgpuShaderBackend {
             // Fallback path: double-buffered D3D11 staging upload directly from mapped RowPitch.
             let mut stream_updated = false;
             let res = stream.player.poll_frame_mapped(|info, pixels, row_pitch| {
-                if stream.width != info.width || stream.height != info.height {
+                if stream.width != info.width
+                    || stream.height != info.height
+                    || stream.texture.format() != wgpu::TextureFormat::Bgra8UnormSrgb
+                {
                     let (tex, bg) = create_textured_quad_resources(
                         device,
                         bgl,
@@ -1300,6 +1331,22 @@ impl RenderBackend for WgpuShaderBackend {
         }
 
         let video_frames_decoded = self.poll_video_streams();
+        // Keep the last good frame (or the catalog poster) on a decoder failure.
+        // A standalone file may have neither, especially on daemon startup.
+        let unavailable: Vec<_> = self
+            .surfaces
+            .iter()
+            .filter_map(|surface| {
+                let WallpaperSource::Video { path, .. } = &surface.source else {
+                    return None;
+                };
+                let stream = self.videos.get(path)?;
+                (stream.player.failed() && !stream.has_frame).then(|| surface.monitor_id.clone())
+            })
+            .collect();
+        for monitor in unavailable {
+            self.set_shader(Some(&monitor), DEFAULT_SHADER_ID)?;
+        }
         let mut web_presented = 0usize;
         let reactive = self.reactive_input;
         let packed_bands = reactive.pack_bands();
@@ -1318,7 +1365,8 @@ impl RenderBackend for WgpuShaderBackend {
                 WallpaperSource::Shader { .. } => true,
                 WallpaperSource::Image { .. } => ms.dirty_frames > 0,
                 WallpaperSource::Video { path, .. } => self.videos.get(path).is_some_and(|s| {
-                    ms.dirty_frames > 0 || (s.has_frame && s.frame_generation != ms.last_video_generation)
+                    s.has_frame
+                        && (ms.dirty_frames > 0 || s.frame_generation != ms.last_video_generation)
                 }),
             };
 
@@ -1865,6 +1913,9 @@ fn request_best_adapter(
 
     Err(RenderError::NoAdapter)
 }
+
+#[cfg(test)]
+mod video_tests;
 
 #[cfg(test)]
 mod tests {

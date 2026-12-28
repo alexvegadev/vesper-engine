@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod shaders;
+mod video_compat;
 pub mod video_mf;
 pub mod webview;
 pub mod wgpu_engine;

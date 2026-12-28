@@ -98,6 +98,7 @@ fn main() -> anyhow::Result<()> {
 
     daemon(VesperApp::title, VesperApp::update, VesperApp::view)
         .default_font(crate::style::UI_FONT)
+        .antialiasing(true)
         .subscription(VesperApp::subscription)
         .theme(VesperApp::theme)
         .style(VesperApp::style)

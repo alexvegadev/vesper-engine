@@ -1,9 +1,8 @@
 //! Native Windows Media Foundation (`IMFMediaEngine`) video decoder with D3D11VA
 //! hardware acceleration (`IMFDXGIDeviceManager`).
 //!
-//! Decodes MP4 (H.264 / HEVC / AV1), WebM (VP9 / AV1 via Windows WebM extensions),
-//! MKV, and MOV directly on the GPU via D3D11VA + D3D11 Video Processor NV12->BGRA
-//! conversion, with zero external DLL dependencies.
+//! Uses installed Windows codecs first. An optional FFmpeg conversion lets the same
+//! hardware playback path handle a local video that Windows cannot decode directly.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,9 +28,11 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEngine,
-    IMFMediaEngineClassFactory, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK,
-    MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_ENDED,
-    MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_EVENT_PAUSE,
+    IMFMediaEngineClassFactory, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
+    MF_MEDIA_ENGINE_ERR_DECODE, MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED,
+    MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR,
+    MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_EVENT_PAUSE,
     MF_MEDIA_ENGINE_EVENT_PLAYING, MF_MEDIA_ENGINE_REAL_TIME_MODE,
     MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION, MFARGB, MFCreateAttributes,
     MFCreateDXGIDeviceManager, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoNormalizedRect,
@@ -42,6 +43,7 @@ use windows::Win32::System::Com::{
 use windows::core::{BSTR, Interface, implement};
 
 use crate::RenderError;
+use crate::video_compat::Conversion;
 
 /// Metadata about a decoded video frame ready for GPU upload.
 #[derive(Debug, Clone, Copy)]
@@ -182,9 +184,25 @@ impl Drop for StagingUnmapGuard<'_> {
     }
 }
 
+enum Playback {
+    Original,
+    Converting(Conversion),
+    Compatible,
+    Failed,
+}
+
+impl Playback {
+    fn can_recover(&self, code: u32) -> bool {
+        matches!(self, Self::Original)
+            && (code == MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED.0 as u32
+                || code == MF_MEDIA_ENGINE_ERR_DECODE.0 as u32)
+    }
+}
+
 /// Hardware-accelerated Media Foundation video player backed by D3D11VA (`IMFDXGIDeviceManager`).
 pub struct MfVideoPlayer {
     path: PathBuf,
+    playback: Playback,
     d3d11_device: ID3D11Device,
     d3d11_context: ID3D11DeviceContext,
     _dxgi_manager: IMFDXGIDeviceManager,
@@ -250,33 +268,9 @@ impl MfVideoPlayer {
                 }
             })?;
 
-        let url = BSTR::from(canonical.to_string_lossy().as_ref());
-        unsafe {
-            let _ = engine.SetLoop(true);
-            let _ = engine.SetAutoPlay(true);
-            let _ = engine.SetMuted(muted);
-            let _ = engine.SetVolume(volume.clamp(0.0, 1.0) as f64);
-            engine.SetSource(&url).map_err(|err| {
-                let _ = engine.Shutdown();
-                let _ = MFShutdown();
-                RenderError::VideoLoad {
-                    path: canonical.display().to_string(),
-                    reason: format!("SetSource failed: {err}"),
-                }
-            })?;
-            let _ = engine.Load();
-            let _ = engine.Play();
-        }
-
-        info!(
-            path = %canonical.display(),
-            hw_accel,
-            muted,
-            "opened Media Foundation video wallpaper"
-        );
-
-        Ok(Self {
+        let player = Self {
             path: canonical,
+            playback: Playback::Original,
             d3d11_device,
             d3d11_context,
             _dxgi_manager: dxgi_manager,
@@ -290,7 +284,118 @@ impl MfVideoPlayer {
             pool: None,
             shared_pool: None,
             zero_copy_supported: hw_accel,
-        })
+        };
+        if let Err(err) = player.load_source(&player.path) {
+            if err.code() != MF_E_UNSUPPORTED_BYTESTREAM_TYPE {
+                return Err(RenderError::VideoLoad {
+                    path: player.path.display().to_string(),
+                    reason: format!("SetSource failed: {err}"),
+                });
+            }
+            player.notify_state.error_code.store(
+                MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED.0 as u32,
+                Ordering::Release,
+            );
+        }
+        info!(path = %player.path.display(), hw_accel, muted, "opened Media Foundation video wallpaper");
+        Ok(player)
+    }
+
+    fn load_source(&self, path: &Path) -> windows::core::Result<()> {
+        let url = BSTR::from(path.to_string_lossy().as_ref());
+        unsafe {
+            let _ = self.engine.SetLoop(true);
+            let _ = self.engine.SetAutoPlay(true);
+            let _ = self.engine.SetMuted(self.muted);
+            let _ = self.engine.SetVolume(self.volume as f64);
+            self.engine.SetSource(&url)?;
+            let _ = self.engine.Load();
+            let _ = self.engine.Play();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self.playback, Playback::Failed)
+    }
+
+    pub(crate) fn can_share_frames(&self) -> bool {
+        self.zero_copy_supported
+    }
+
+    fn start_conversion(&mut self) -> Result<(), RenderError> {
+        let _ = unsafe { self.engine.Pause() };
+        info!(path = %self.path.display(), "trying a compatible H.264 copy");
+        self.playback = Playback::Converting(
+            Conversion::start(&self.path)
+                .map_err(|err| RenderError::VideoPlayback(err.to_string()))?,
+        );
+        Ok(())
+    }
+
+    // Both upload paths share one recovery attempt per stream. A failed conversion
+    // must never cause another FFmpeg process to be launched on every frame.
+    fn next_frame(&mut self) -> Result<Option<(i64, u32, u32)>, RenderError> {
+        if self.paused || self.failed() {
+            return Ok(None);
+        }
+        let result = self.tick();
+        if let Err(err) = &result {
+            self.playback = Playback::Failed;
+            let _ = unsafe { self.engine.Pause() };
+            warn!(path = %self.path.display(), error = %err, "video decoder stopped");
+        }
+        result
+    }
+
+    fn tick(&mut self) -> Result<Option<(i64, u32, u32)>, RenderError> {
+        if let Playback::Converting(job) = &self.playback {
+            let Some(copy) = job
+                .poll()
+                .map_err(|err| RenderError::VideoPlayback(err.to_string()))?
+            else {
+                return Ok(None);
+            };
+            // A new callback isolates any late events from the rejected source.
+            let (manager, engine, notify) =
+                create_media_engine(&self.d3d11_device).map_err(RenderError::VideoPlayback)?;
+            let _ = unsafe { self.engine.Shutdown() };
+            self.engine = engine;
+            self._dxgi_manager = manager;
+            self.notify_state = notify;
+            self.last_pts = None;
+            self.pool = None;
+            self.shared_pool = None;
+            self.playback = Playback::Compatible;
+            self.load_source(&copy)
+                .map_err(|err| RenderError::VideoPlayback(err.to_string()))?;
+            info!(path = %self.path.display(), "using compatible H.264 copy");
+            return Ok(None);
+        }
+
+        // Some MP4s with an unsupported video track still start playing audio.
+        let error = self.error_code().or_else(|| {
+            (self.last_pts.is_none()
+                && self.notify_state.can_play.load(Ordering::Acquire)
+                && !unsafe { self.engine.HasVideo() }.as_bool())
+            .then_some(MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED.0 as u32)
+        });
+        if let Some(code) = error {
+            if self.playback.can_recover(code) {
+                self.start_conversion()?;
+                return Ok(None);
+            }
+            return Err(RenderError::VideoPlayback(format!(
+                "Media Foundation error code {code}"
+            )));
+        }
+        let Ok(pts) = (unsafe { self.engine.OnVideoStreamTick() }) else {
+            return Ok(None);
+        };
+        if pts < 0 || self.last_pts == Some(pts) {
+            return Ok(None);
+        }
+        Ok(self.native_size().map(|(w, h)| (pts, w, h)))
     }
 
     pub fn path(&self) -> &Path {
@@ -334,7 +439,9 @@ impl MfVideoPlayer {
     pub fn resume(&mut self) {
         if self.paused {
             self.paused = false;
-            let _ = unsafe { self.engine.Play() };
+            if matches!(self.playback, Playback::Original | Playback::Compatible) {
+                let _ = unsafe { self.engine.Play() };
+            }
         }
     }
 
@@ -375,25 +482,7 @@ impl MfVideoPlayer {
                 "zero-copy DX12 interop disabled".into(),
             ));
         }
-        if self.paused {
-            return Ok(None);
-        }
-        if let Some(code) = self.error_code() {
-            return Err(RenderError::VideoPlayback(format!(
-                "Media Foundation error code {code} while playing '{}'",
-                self.path.display()
-            )));
-        }
-
-        let pts = match unsafe { self.engine.OnVideoStreamTick() } {
-            Ok(pts) => pts,
-            Err(_) => return Ok(None),
-        };
-        if pts < 0 || self.last_pts == Some(pts) {
-            return Ok(None);
-        }
-
-        let Some((w, h)) = self.native_size() else {
+        let Some((pts, w, h)) = self.next_frame()? else {
             return Ok(None);
         };
 
@@ -625,28 +714,7 @@ impl MfVideoPlayer {
     where
         F: FnMut(VideoFrameInfo, &[u8], u32),
     {
-        if self.paused {
-            return Ok(false);
-        }
-
-        if let Some(code) = self.error_code() {
-            return Err(RenderError::VideoPlayback(format!(
-                "Media Foundation error code {code} while playing '{}'",
-                self.path.display()
-            )));
-        }
-
-        let pts = match unsafe { self.engine.OnVideoStreamTick() } {
-            Ok(pts) => pts,
-            Err(_) => return Ok(false),
-        };
-
-        // OnVideoStreamTick returns S_FALSE with pts == i64::MIN (or unchanged) when no new frame is due.
-        if pts < 0 || self.last_pts == Some(pts) {
-            return Ok(false);
-        }
-
-        let Some((w, h)) = self.native_size() else {
+        let Some((pts, w, h)) = self.next_frame()? else {
             return Ok(false);
         };
 
@@ -961,6 +1029,59 @@ fn normalize_windows_path(path: &Path) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_retry_codec_errors_on_the_original_source() {
+        let unsupported = MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED.0 as u32;
+        assert!(Playback::Original.can_recover(unsupported));
+        assert!(Playback::Original.can_recover(MF_MEDIA_ENGINE_ERR_DECODE.0 as u32));
+        assert!(!Playback::Original.can_recover(1)); // aborted
+        assert!(!Playback::Original.can_recover(5)); // encrypted
+        assert!(!Playback::Compatible.can_recover(unsupported));
+        assert!(!Playback::Failed.can_recover(unsupported));
+    }
+
+    #[test]
+    #[ignore = "set VESPER_TEST_VIDEO to a moving local video"]
+    fn local_video_decodes_visible_frames() {
+        use std::time::{Duration, Instant};
+
+        let path = std::env::var_os("VESPER_TEST_VIDEO").unwrap();
+        let mut player = MfVideoPlayer::open(PathBuf::from(path), 0.0, true).unwrap();
+        let start = Instant::now();
+        let mut first = None;
+        let mut changed = false;
+        while start.elapsed() < Duration::from_secs(30) {
+            player
+                .poll_frame_mapped(|info, data, pitch| {
+                    let pixels: Vec<_> = data
+                        .chunks(pitch as usize)
+                        .step_by(8)
+                        .flat_map(|row| row[..info.width as usize * 4].chunks(4).step_by(8))
+                        .map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                        .collect();
+                    if pixels.iter().flatten().any(|&v| v > 30) {
+                        changed = first.get_or_insert_with(|| pixels.clone()) != &pixels;
+                    }
+                })
+                .unwrap();
+            if changed {
+                eprintln!(
+                    "Visible motion at {:?} after {:?}",
+                    player.native_size(),
+                    start.elapsed()
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "No visible motion, ready={}, size={:?}, pts={:?}",
+            player.is_ready(),
+            player.native_size(),
+            player.last_pts
+        );
+    }
 
     #[test]
     fn missing_video_returns_clean_error() {

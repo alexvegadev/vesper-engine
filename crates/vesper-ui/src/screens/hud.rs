@@ -1,20 +1,30 @@
 use std::collections::HashMap;
 
 use iced::widget::{
-    Column, Space, button, canvas, column, container, image as iced_image, row, scrollable, text,
+    Column, Space, button, column, container, image as iced_image, row, scrollable, text,
     text_input,
 };
-use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
+use iced::{Alignment, Element, Length, Padding};
 use vesper_protocol::MonitorId;
 
 use crate::app::{Message, hud_input_id};
 use crate::library::LibraryItem;
 use crate::style;
-use crate::widgets::{IconColor, IconKind, PreviewArtwork, PreviewBanner, icon};
+use crate::widgets::{IconColor, IconKind, icon, preview};
+
+const LIST_ID: &str = "vesper-switcher-list";
+
+/// Keep the selection visible through keyboard navigation and wraparound.
+pub fn reveal(index: usize, count: usize) -> iced::Task<Message> {
+    let y = index as f32 / count.saturating_sub(1).max(1) as f32;
+    scrollable::snap_to(
+        scrollable::Id::new(LIST_ID),
+        scrollable::RelativeOffset { x: 0., y },
+    )
+}
 
 pub fn view<'a>(
     items: &[&'a LibraryItem],
-    preview_caches: &'a HashMap<String, canvas::Cache>,
     local_thumbs: &'a HashMap<String, iced_image::Handle>,
     query: &'a str,
     selected_idx: usize,
@@ -22,17 +32,17 @@ pub fn view<'a>(
     target_all: bool,
 ) -> Element<'a, Message> {
     let target_label = if target_all {
-        "All Displays (Tab)".to_string()
+        "All displays".to_string()
     } else if let Some(mon) = cursor_monitor {
-        format!("{mon} (Tab)")
+        mon.to_string()
     } else {
-        "All Displays (Tab)".to_string()
+        "All displays".to_string()
     };
 
     let header = row![
         container(Space::new(8, 8)).style(style::brand_badge),
-        text("QUICK SWITCHER")
-            .size(11)
+        text("Quick Switcher")
+            .size(17)
             .font(style::font_bold())
             .style(style::primary_text),
         Space::with_width(Length::Fill),
@@ -44,8 +54,9 @@ pub fn view<'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let search = text_input("Type to switch wallpaper instantly...", query)
+    let search = text_input("Search wallpapers", query)
         .id(hud_input_id())
+        .icon(style::search_icon())
         .on_input(Message::HudQueryChanged)
         .on_submit(Message::HudApplySelected)
         .padding(Padding::from([12, 14]))
@@ -66,51 +77,31 @@ pub fn view<'a>(
     } else {
         for (idx, item) in items.iter().enumerate() {
             let selected = idx == selected_idx;
-            let thumb: Element<'a, Message> = if let Some(handle) = local_thumbs.get(&item.id) {
-                container(
-                    iced_image(handle.clone())
-                        .content_fit(ContentFit::Cover)
-                        .width(Length::Fixed(72.0))
-                        .height(Length::Fixed(42.0)),
-                )
-                .width(Length::Fixed(72.0))
-                .height(Length::Fixed(42.0))
-                .clip(true)
-                .into()
-            } else if let Some(cache) = preview_caches.get(&item.id) {
-                let artwork = PreviewArtwork::from_source(&item.source, item.accent_rgb);
-                // Row selection highlight is styled on `hud_row_button`, so the preview canvas
-                // stays static and never needs cache invalidation on Up/Down key presses.
-                canvas(PreviewBanner::new(artwork, false, cache))
-                    .width(Length::Fixed(72.0))
-                    .height(Length::Fixed(42.0))
-                    .into()
-            } else {
-                Space::new(72, 42).into()
-            };
+            let thumb = preview(item, local_thumbs.get(&item.id), Length::Fixed(76.0), 43.0);
 
             let row_content = row![
                 thumb,
                 column![
                     row![
-                        text(&item.title).size(14).font(style::font_semibold()),
+                        crate::widgets::single_line(
+                            item.title.as_str(),
+                            14.,
+                            style::font_semibold(),
+                            false
+                        ),
                         if item.favorite {
-                            icon(
-                                IconKind::StarFilled,
-                                12.0,
-                                IconColor::Custom(Color::from_rgb(0.98, 0.78, 0.28)),
-                            )
+                            icon(IconKind::StarFilled, 12.0, IconColor::Custom(style::STAR))
                         } else {
                             Space::new(0, 0).into()
                         },
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
-                    text(item.kind_badge()).size(10).style(style::muted_text),
+                    text(item.kind_badge()).size(12).style(style::muted_text),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                text(if selected { "Enter to Apply" } else { "" })
+                text(if selected { "Enter to apply" } else { "" })
                     .size(11)
                     .font(style::font_semibold())
                     .style(style::primary_text),
@@ -129,7 +120,7 @@ pub fn view<'a>(
     }
 
     let footer = row![
-        text("Up/Down Navigate  |  Enter Apply  |  Tab Scope  |  Esc Close")
+        text("↑ ↓   Navigate       Enter   Apply       Tab   Display       Esc   Close")
             .size(11)
             .style(style::muted_text),
         Space::with_width(Length::Fill),
@@ -144,7 +135,8 @@ pub fn view<'a>(
         column![
             header,
             search,
-            scrollable(list)
+            scrollable(list.padding(Padding::ZERO.right(10)))
+                .id(scrollable::Id::new(LIST_ID))
                 .style(style::thin_scrollable)
                 .height(Length::Fill),
             footer,

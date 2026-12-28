@@ -23,6 +23,9 @@ pub enum IconKind {
     Maximize,
     Restore,
     Close,
+    Trash,
+    Pause,
+    Next,
     Dot,
 }
 
@@ -75,10 +78,7 @@ impl<Message> canvas::Program<Message> for VectorIcon {
         let color = match self.color {
             IconColor::Primary => theme.palette().primary,
             IconColor::Text => theme.palette().text,
-            IconColor::Muted => Color {
-                a: 0.62,
-                ..theme.palette().text
-            },
+            IconColor::Muted => crate::style::muted_text_color(theme),
             IconColor::Custom(c) => c,
         };
 
@@ -90,7 +90,7 @@ impl<Message> canvas::Program<Message> for VectorIcon {
 
         let geom = state.cache.draw(renderer, bounds.size(), |frame| {
             let s = frame.width().min(frame.height());
-            let sw = (s * 0.115).clamp(1.2, 2.0);
+            let sw = (s * 0.092).clamp(1.2, 1.7);
             let stroke = Stroke::default()
                 .with_width(sw)
                 .with_color(color)
@@ -113,6 +113,45 @@ impl<Message> canvas::Program<Message> for VectorIcon {
                 IconKind::Maximize => draw_maximize(frame, s, stroke),
                 IconKind::Restore => draw_restore(frame, s, stroke),
                 IconKind::Close => draw_close(frame, s, stroke),
+                IconKind::Trash => {
+                    for (x1, y1, x2, y2) in [
+                        (0.13, 0.27, 0.87, 0.27),
+                        (0.39, 0.12, 0.61, 0.12),
+                        (0.24, 0.30, 0.28, 0.87),
+                        (0.76, 0.30, 0.72, 0.87),
+                        (0.28, 0.87, 0.72, 0.87),
+                        (0.43, 0.44, 0.43, 0.70),
+                        (0.57, 0.44, 0.57, 0.70),
+                    ] {
+                        frame.stroke(
+                            &Path::line(Point::new(x1 * s, y1 * s), Point::new(x2 * s, y2 * s)),
+                            stroke.with_width(s * 0.085),
+                        );
+                    }
+                }
+                IconKind::Pause => {
+                    for x in [0.23, 0.57] {
+                        frame.fill_rectangle(
+                            Point::new(s * x, s * 0.16),
+                            Size::new(s * 0.2, s * 0.68),
+                            color,
+                        );
+                    }
+                }
+                IconKind::Next => {
+                    let triangle = Path::new(|p| {
+                        p.move_to(Point::new(s * 0.14, s * 0.16));
+                        p.line_to(Point::new(s * 0.68, s * 0.50));
+                        p.line_to(Point::new(s * 0.14, s * 0.84));
+                        p.close();
+                    });
+                    frame.fill(&triangle, color);
+                    frame.fill_rectangle(
+                        Point::new(s * 0.72, s * 0.16),
+                        Size::new(s * 0.14, s * 0.68),
+                        color,
+                    );
+                }
                 IconKind::Dot => {
                     let c = Path::circle(Point::new(s * 0.5, s * 0.5), s * 0.38);
                     frame.fill(&c, color);
@@ -132,7 +171,8 @@ fn draw_grid(frame: &mut Frame, s: f32, stroke: Stroke<'_>) {
         for col in 0..2 {
             let x = pad + col as f32 * (cell + gap);
             let y = pad + row as f32 * (cell + gap);
-            let p = Path::rounded_rectangle(Point::new(x, y), Size::new(cell, cell), (s * 0.08).into());
+            let p =
+                Path::rounded_rectangle(Point::new(x, y), Size::new(cell, cell), (s * 0.08).into());
             frame.stroke(&p, stroke);
         }
     }
@@ -142,7 +182,7 @@ fn draw_star(frame: &mut Frame, s: f32, color: Color, stroke: Stroke<'_>, filled
     let cx = s * 0.5;
     let cy = s * 0.52;
     let outer = s * 0.40;
-    let inner = s * 0.18;
+    let inner = s * 0.20;
     let path = Path::new(|b| {
         for i in 0..10 {
             let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
@@ -196,7 +236,11 @@ fn draw_monitor(frame: &mut Frame, s: f32, stroke: Stroke<'_>) {
 }
 
 fn draw_sliders(frame: &mut Frame, s: f32, color: Color, stroke: Stroke<'_>) {
-    let rows = [(0.26_f32, 0.34_f32), (0.50_f32, 0.66_f32), (0.74_f32, 0.42_f32)];
+    let rows = [
+        (0.26_f32, 0.34_f32),
+        (0.50_f32, 0.66_f32),
+        (0.74_f32, 0.42_f32),
+    ];
     for (y_f, knob_f) in rows {
         let y = s * y_f;
         let line = Path::line(Point::new(s * 0.14, y), Point::new(s * 0.86, y));
@@ -262,7 +306,10 @@ fn draw_chevron(frame: &mut Frame, s: f32, stroke: Stroke<'_>, left: bool) {
 }
 
 fn draw_minimize(frame: &mut Frame, s: f32, stroke: Stroke<'_>) {
-    let line = Path::line(Point::new(s * 0.18, s * 0.54), Point::new(s * 0.82, s * 0.54));
+    let line = Path::line(
+        Point::new(s * 0.18, s * 0.54),
+        Point::new(s * 0.82, s * 0.54),
+    );
     frame.stroke(&line, stroke);
 }
 

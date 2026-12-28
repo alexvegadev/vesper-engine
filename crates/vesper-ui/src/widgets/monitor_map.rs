@@ -66,7 +66,11 @@ impl<'a> MonitorMapCanvas<'a> {
                 let y = offset_y + (m.bounds.y as f32 - min_y) * scale + 3.0;
                 let w = (m.bounds.width as f32 * scale - 6.0).max(36.0);
                 let h = (m.bounds.height as f32 * scale - 6.0).max(28.0);
-                (m.id.clone(), Rectangle::new(Point::new(x, y), Size::new(w, h)), m)
+                (
+                    m.id.clone(),
+                    Rectangle::new(Point::new(x, y), Size::new(w, h)),
+                    m,
+                )
             })
             .collect()
     }
@@ -127,7 +131,7 @@ impl canvas::Program<crate::app::Message> for MonitorMapCanvas<'_> {
         let local_cursor = cursor.position_in(bounds);
 
         // Subtle dot-grid backdrop
-        let dot_color = Color { a: 0.14, ..p.text };
+        let dot_color = crate::style::subtle_border(theme);
         let step = 20.0;
         let mut y = 12.0;
         while y < bounds.height {
@@ -149,7 +153,7 @@ impl canvas::Program<crate::app::Message> for MonitorMapCanvas<'_> {
 
             let fill_color = if is_targeted {
                 Color {
-                    a: if is_hovered { 0.30 } else { 0.22 },
+                    a: if is_hovered { 0.16 } else { 0.07 },
                     ..p.primary
                 }
             } else if is_hovered {
@@ -175,24 +179,32 @@ impl canvas::Program<crate::app::Message> for MonitorMapCanvas<'_> {
 
             // Monitor label + resolution centered inside rectangle
             let center = rect.center();
-            let title = if mon.is_primary {
+            let compact = rect.width < 135.0 || rect.height < 58.0;
+            let title = if compact {
+                (idx + 1).to_string()
+            } else if mon.is_primary {
                 format!("Display {} (Primary)", idx + 1)
             } else {
                 format!("Display {}", idx + 1)
             };
             frame.fill_text(Text {
                 content: title,
-                position: Point::new(center.x, center.y - 10.0),
+                position: Point::new(center.x, if compact { center.y } else { center.y - 10.0 }),
                 color: p.text,
                 size: 13.0.into(),
+                font: crate::style::font_semibold(),
                 horizontal_alignment: Horizontal::Center,
                 vertical_alignment: Vertical::Center,
                 ..Text::default()
             });
 
+            if compact {
+                continue;
+            }
             frame.fill_text(Text {
+                font: crate::style::UI_FONT,
                 content: format!(
-                    "{}x{} | {}%",
+                    "{} × {}  ·  {}%",
                     mon.bounds.width, mon.bounds.height, mon.scale_percent
                 ),
                 position: Point::new(center.x, center.y + 10.0),

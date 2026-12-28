@@ -4,7 +4,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
-use vesper_protocol::{VideoFit, WallpaperSource};
+use vesper_protocol::{
+    DaemonStatus, TargetMonitor, VideoFit, WallpaperAssignment, WallpaperSource,
+};
+
+/// Keep the playback panel and the library in sync when targeting one display.
+pub fn target_assignments<'a>(
+    status: &'a DaemonStatus,
+    target: &'a TargetMonitor,
+) -> impl Iterator<Item = &'a WallpaperAssignment> {
+    status.assignments.iter().filter(move |a| match target {
+        TargetMonitor::All => true,
+        TargetMonitor::Id(id) => id == &a.monitor_id,
+        TargetMonitor::Primary => status
+            .monitors
+            .iter()
+            .any(|m| m.is_primary && m.id == a.monitor_id),
+    })
+}
 
 /// Supported local video extensions when adding files or scanning folders.
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov", "wmv", "m4v"];
@@ -42,6 +59,20 @@ pub struct LibraryItem {
 }
 
 impl LibraryItem {
+    /// A video keeps its identity when the playback fit or mute setting changes.
+    pub fn matches_source(&self, source: &WallpaperSource) -> bool {
+        match (&self.source, source) {
+            (WallpaperSource::Video { path, .. }, WallpaperSource::Video { path: active, .. })
+            | (WallpaperSource::Image { path, .. }, WallpaperSource::Image { path: active, .. }) => {
+                path == active
+            }
+            (WallpaperSource::Web { url, .. }, WallpaperSource::Web { url: active, .. }) => {
+                url == active
+            }
+            _ => self.source == *source,
+        }
+    }
+
     pub fn is_video(&self) -> bool {
         matches!(self.source, WallpaperSource::Video { .. })
     }
@@ -56,10 +87,10 @@ impl LibraryItem {
 
     pub fn kind_badge(&self) -> &'static str {
         match self.source {
-            WallpaperSource::Shader { .. } => "WGSL SHADER",
-            WallpaperSource::Video { .. } => "LIVE VIDEO",
-            WallpaperSource::Web { .. } => "WEBVIEW2",
-            WallpaperSource::Image { .. } => "UHD IMAGE",
+            WallpaperSource::Shader { .. } => "Shader",
+            WallpaperSource::Video { .. } => "Video",
+            WallpaperSource::Web { .. } => "Web",
+            WallpaperSource::Image { .. } => "Image",
         }
     }
 
@@ -345,8 +376,11 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
     if nb.len() > hb.len() {
         return false;
     }
-    hb.windows(nb.len())
-        .any(|win| win.iter().zip(nb.iter()).all(|(a, b)| a.to_ascii_lowercase() == *b))
+    hb.windows(nb.len()).any(|win| {
+        win.iter()
+            .zip(nb.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
 }
 
 pub fn is_supported_video_path(path: &Path) -> bool {
@@ -474,6 +508,21 @@ mod tests {
 
         assert!(lib.remove_item(&added.id));
         assert_eq!(lib.items.len(), 4);
+    }
+
+    #[test]
+    fn current_video_is_identified_independently_of_playback_options() {
+        let mut library = LocalLibrary::default();
+        let video = library
+            .add_video_file(Path::new("rain.mp4"), VideoFit::Cover)
+            .unwrap();
+        let mut active = video.source.clone();
+        if let WallpaperSource::Video { fit, muted, .. } = &mut active {
+            *fit = VideoFit::Contain;
+            *muted = !*muted;
+        }
+        assert!(video.matches_source(&active));
+        assert!(!library.items[0].matches_source(&active));
     }
 
     #[test]

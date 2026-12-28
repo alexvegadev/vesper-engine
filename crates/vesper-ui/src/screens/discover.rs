@@ -1,17 +1,18 @@
 use std::collections::HashMap;
 
 use iced::widget::{
-    Column, Row, Space, button, column, container, image as iced_image, responsive, row, scrollable,
-    stack, text, text_input,
+    Space, button, column, container, image as iced_image, pick_list, responsive, row, scrollable,
+    stack, text,
 };
 use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 use vesper_catalog::{CatalogEntry, CatalogProvider, PackageKind};
 
+use super::gallery;
 use crate::app::Message;
 use crate::style;
-use crate::widgets::{IconColor, IconKind, icon};
+use crate::widgets::{IconColor, IconKind, icon, rounded_top};
 
-/// Filterable source tabs in Discover Online (matching Aura's Explore catalog sources).
+/// Online catalog sources available in Discover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiscoverSource {
     #[default]
@@ -23,10 +24,16 @@ pub enum DiscoverSource {
     DenverCoder1,
 }
 
+impl std::fmt::Display for DiscoverSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 impl DiscoverSource {
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All Sources",
+            Self::All => "All sources",
             Self::MotionBgs => "MotionBGS (Live)",
             Self::LiveWallpapers4Free => "LiveWP4Free (Live)",
             Self::Wallhaven => "Wallhaven",
@@ -45,12 +52,11 @@ impl DiscoverSource {
 
     pub fn search_placeholder(self) -> &'static str {
         match self {
-            Self::All => "Search live MP4 & UHD wallpapers across all 5 Aura sources...",
-            Self::MotionBgs => "Search MotionBGS 4K/HD animated live wallpapers...",
-            Self::LiveWallpapers4Free => "Search LiveWallpapers4Free animated video backgrounds...",
-            Self::Wallhaven => "Search Wallhaven UHD photography & art (e.g. cyberpunk, aurora)...",
-            Self::DenverCoder1 => "Filter DenverCoder1 minimalist collection (e.g. forest, mountain)...",
-            Self::BingDaily => "Bing Daily updates every day automatically...",
+            Self::All => "Search all sources",
+            Self::MotionBgs | Self::LiveWallpapers4Free => "Search video wallpapers",
+            Self::Wallhaven => "Search art and photography",
+            Self::DenverCoder1 => "Search minimalist wallpapers",
+            Self::BingDaily => "Bing Daily",
         }
     }
 }
@@ -70,179 +76,131 @@ pub fn view<'a>(
     loading: bool,
     downloading_id: Option<&'a str>,
     error_msg: Option<&'a str>,
+    display_picker: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let hero = row![
-        column![
-            text("Discover")
-                .size(22)
-                .font(style::font_bold()),
-            text("Live MP4 scenes & UHD artwork from Aura's open wallpaper sources")
-                .size(12)
-                .style(style::muted_text),
-        ]
-        .spacing(2),
+    let mut header = row![
+        text("Discover").size(28).font(style::font_bold()),
         Space::with_width(Length::Fill),
-        container(
-            text(if loading {
-                "Syncing feeds...".to_string()
-            } else {
-                format!("{} wallpapers | Page {}", entries.len(), page)
-            })
-            .size(11)
-            .font(style::font_medium())
-            .style(style::muted_text)
-        )
-        .padding(Padding::from([5, 11]))
-        .style(style::count_badge(false)),
     ]
-    .align_y(Alignment::Center);
-
-    let source_chip = |s: DiscoverSource| {
-        button(
-            text(s.label())
-                .size(12)
-                .font(if source == s {
-                    style::font_semibold()
-                } else {
-                    style::font_medium()
-                }),
-        )
-        .padding(Padding::from([7, 13]))
-        .style(style::segment_chip(source == s))
-        .on_press(Message::CatalogSourceSelected(s))
-    };
-
-    let source_bar = row![
-        source_chip(DiscoverSource::All),
-        source_chip(DiscoverSource::MotionBgs),
-        source_chip(DiscoverSource::LiveWallpapers4Free),
-        source_chip(DiscoverSource::Wallhaven),
-        source_chip(DiscoverSource::BingDaily),
-        source_chip(DiscoverSource::DenverCoder1),
-    ]
-    .spacing(7)
-    .align_y(Alignment::Center);
-
-    let search_bar: Element<'a, Message> = if source.supports_search() {
-        row![
-            text_input(source.search_placeholder(), query)
-                .id(text_input::Id::new("vesper-catalog-search"))
-                .on_input(Message::CatalogQueryChanged)
-                .on_submit(Message::CatalogFetch)
-                .padding(Padding::from([10, 14]))
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .height(38)
+    .padding(Padding::ZERO.right(10));
+    if !entries.is_empty() {
+        header = header.push(
+            text(format!("{} results  ·  Page {page}", entries.len()))
                 .size(13)
-                .style(style::search_input)
-                .width(Length::Fill),
-            button(
-                text(if loading { "Loading..." } else { "Search" })
-                    .size(13)
-                    .font(style::font_semibold())
-            )
-            .padding(Padding::from([10, 18]))
-            .style(style::primary_button)
-            .on_press_maybe((!loading).then_some(Message::CatalogFetch)),
-        ]
+                .style(style::muted_text),
+        );
+    }
+    let header = header.push(display_picker);
+    let provider = pick_list(
+        [
+            DiscoverSource::All,
+            DiscoverSource::MotionBgs,
+            DiscoverSource::LiveWallpapers4Free,
+            DiscoverSource::Wallhaven,
+            DiscoverSource::BingDaily,
+            DiscoverSource::DenverCoder1,
+        ],
+        Some(source),
+        Message::CatalogSourceSelected,
+    )
+    .text_size(13)
+    .padding([9, 12])
+    .style(style::clean_pick_list)
+    .menu_style(style::menu);
+    let mut toolbar = row![provider]
         .spacing(10)
         .align_y(Alignment::Center)
-        .into()
+        .height(36)
+        .padding(Padding::ZERO.right(10));
+    let action = if source.supports_search() {
+        toolbar = toolbar.push(gallery::search(
+            "vesper-catalog-search",
+            source.search_placeholder(),
+            query,
+            Message::CatalogQueryChanged,
+            (!loading).then_some(Message::CatalogFetch),
+        ));
+        "Search"
     } else {
-        row![
-            text("Daily curated 3840x2160 Bing photography - cached locally as verified Vesper packages.")
-                .size(12)
+        toolbar = toolbar.push(
+            text("Daily 4K photography")
+                .size(13)
+                .width(Length::Fill)
                 .style(style::muted_text),
-            Space::with_width(Length::Fill),
-            button(
-                text(if loading { "Loading..." } else { "Refresh Feed" })
-                    .size(12)
-                    .font(style::font_semibold())
-            )
-            .padding(Padding::from([8, 16]))
-            .style(style::primary_button)
-            .on_press_maybe((!loading).then_some(Message::CatalogFetch)),
-        ]
-        .align_y(Alignment::Center)
-        .into()
+        );
+        "Refresh"
     };
-
-    let header = column![hero, source_bar, search_bar].spacing(12);
+    let toolbar = toolbar.push(
+        button(
+            text(if loading { "Loading…" } else { action })
+                .size(13)
+                .font(style::font_semibold()),
+        )
+        .padding([9, 18])
+        .style(style::primary_button)
+        .on_press_maybe((!loading).then_some(Message::CatalogFetch)),
+    );
 
     let body: Element<'a, Message> = if let Some(err) = error_msg {
         container(
             column![
-                text("Could Not Reach Catalog").size(17).font(style::font_semibold()),
-                text(err).size(12).style(style::muted_text),
-                Space::with_height(8),
+                icon(IconKind::Compass, 32., IconColor::Muted),
+                text("Couldn’t load the catalog")
+                    .size(19)
+                    .font(style::font_semibold()),
+                container(
+                    scrollable(text(err).size(13).style(style::muted_text))
+                        .style(style::thin_scrollable)
+                )
+                .max_height(140),
                 button(text("Retry").size(13).font(style::font_semibold()))
-                    .padding(Padding::from([9, 20]))
-                    .style(style::primary_button)
+                    .padding([9, 18])
+                    .style(style::subtle_button)
                     .on_press(Message::CatalogFetch),
             ]
-            .spacing(6)
+            .max_width(420)
+            .spacing(12)
             .align_x(Alignment::Center),
         )
-        .padding(48)
-        .width(Length::Fill)
-        .center_x(Length::Fill)
-        .into()
-    } else if loading && entries.is_empty() {
-        container(
-            column![
-                text("Fetching live & UHD wallpapers...")
-                    .size(15)
-                    .font(style::font_medium()),
-                text("Pulling results and thumbnail previews from online catalogs")
-                    .size(12)
-                    .style(style::muted_text),
-            ]
-            .spacing(6)
-            .align_x(Alignment::Center),
-        )
-        .padding(56)
-        .width(Length::Fill)
-        .center_x(Length::Fill)
+        .center(Length::Fill)
         .into()
     } else if entries.is_empty() {
-        container(
-            column![
-                text("No Wallpapers Found").size(17).font(style::font_semibold()),
-                text("Try a different search term or switch to another catalog source.")
-                    .size(12)
+        let mut state = column![
+            icon(IconKind::Compass, 32., IconColor::Primary),
+            text(if loading {
+                "Loading wallpapers…"
+            } else {
+                "No wallpapers found"
+            })
+            .size(19)
+            .font(style::font_semibold()),
+        ]
+        .spacing(12)
+        .align_x(Alignment::Center);
+        if !loading {
+            state = state.push(
+                text("Try another search or choose a different source.")
+                    .size(13)
                     .style(style::muted_text),
-                Space::with_height(8),
-                button(text("Reload Catalog").size(13).font(style::font_semibold()))
-                    .padding(Padding::from([9, 18]))
-                    .style(style::primary_button)
-                    .on_press(Message::CatalogFetch),
-            ]
-            .spacing(6)
-            .align_x(Alignment::Center),
-        )
-        .padding(56)
-        .width(Length::Fill)
-        .center_x(Length::Fill)
-        .into()
+            );
+            if page > 1 {
+                state = state.push(
+                    button(text("Previous page").size(13))
+                        .padding([9, 18])
+                        .style(style::subtle_button)
+                        .on_press(Message::CatalogPrevPage),
+                );
+            }
+        }
+        container(state).center(Length::Fill).into()
     } else {
         responsive(move |bounds| {
-            let cols = if bounds.width >= 960.0 {
-                3
-            } else if bounds.width >= 560.0 {
-                2
-            } else {
-                1
-            };
-
-            let mut grid = Column::new().spacing(16).width(Length::Fill);
-            for chunk in entries.chunks(cols) {
-                let mut r = Row::new().spacing(16).width(Length::Fill);
-                for entry in chunk {
-                    r = r.push(view_catalog_card(entry, thumbs, downloading_id));
-                }
-                for _ in chunk.len()..cols {
-                    r = r.push(Space::with_width(Length::Fill));
-                }
-                grid = grid.push(r);
-            }
-
+            let mut grid = gallery::grid(entries.len(), bounds, |i, height| {
+                view_catalog_card(&entries[i], thumbs, downloading_id, height)
+            });
             if source.supports_paging() {
                 let pager = row![
                     button(
@@ -281,21 +239,12 @@ pub fn view<'a>(
                 grid = grid.push(pager);
             }
 
-            scrollable(grid.padding(Padding {
-                top: 2.0,
-                right: 10.0,
-                bottom: 24.0,
-                left: 0.0,
-            }))
-            .style(style::thin_scrollable)
-            .height(Length::Fill)
-            .into()
+            gallery::scroll(grid)
         })
         .into()
     };
-
-    column![header, body]
-        .spacing(16)
+    column![header, toolbar, body]
+        .spacing(18)
         .height(Length::Fill)
         .into()
 }
@@ -310,38 +259,26 @@ fn provider_accent(provider: CatalogProvider, fallback: [u8; 3]) -> Color {
     }
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    let mut chars = s.chars();
-    let taken: String = chars.by_ref().take(max).collect();
-    if chars.next().is_some() {
-        format!("{taken}...")
-    } else {
-        taken
-    }
-}
-
 fn view_catalog_card<'a>(
     entry: &'a CatalogEntry,
     thumbs: &'a HashMap<String, iced_image::Handle>,
     downloading_id: Option<&'a str>,
+    height: f32,
 ) -> Element<'a, Message> {
-    const PREVIEW_H: f32 = 166.0;
-
     let accent = provider_accent(entry.provider, entry.accent_rgb);
     let key = entry_thumb_key(entry);
     let is_busy = downloading_id == Some(entry.id.as_str());
     let is_video = entry.kind == PackageKind::Video;
 
-    // Real decoded GPU thumbnail image or sleek loading placeholder
     let media_surface: Element<'a, Message> = if let Some(handle) = thumbs.get(&key) {
         container(
             iced_image(handle.clone())
                 .content_fit(ContentFit::Cover)
                 .width(Length::Fill)
-                .height(Length::Fixed(PREVIEW_H)),
+                .height(Length::Fixed(height)),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(PREVIEW_H))
+        .height(Length::Fixed(height))
         .clip(true)
         .into()
     } else {
@@ -356,7 +293,7 @@ fn view_catalog_card<'a>(
                     24.0,
                     IconColor::Custom(Color { a: 0.78, ..accent }),
                 ),
-                text("Loading preview...")
+                text(entry.provider.short_label())
                     .size(11)
                     .style(style::muted_text),
             ]
@@ -364,101 +301,56 @@ fn view_catalog_card<'a>(
             .align_x(Alignment::Center),
         )
         .center_x(Length::Fill)
-        .center_y(Length::Fixed(PREVIEW_H))
+        .center_y(Length::Fixed(height))
         .style(style::media_placeholder(accent))
         .into()
     };
 
-    let kind_color = if is_video {
-        Color::from_rgb(0.68, 0.48, 1.0)
-    } else {
-        Color::from_rgb(0.18, 0.88, 0.72)
-    };
-    let kind_text = if is_video { "LIVE MP4" } else { "UHD IMAGE" };
-
-    let top_overlay = row![
-        container(
-            row![
-                icon(
-                    if is_video {
-                        IconKind::Play
-                    } else {
-                        IconKind::Image
-                    },
-                    10.0,
-                    IconColor::Custom(kind_color),
-                ),
-                text(kind_text)
-                    .size(10)
-                    .font(style::font_bold())
-                    .color(kind_color),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center)
-        )
-        .padding(Padding::from([4, 9]))
-        .style(style::glass_pill(kind_color)),
-        Space::with_width(Length::Fill),
-        container(
-            text(entry.provider.short_label())
-                .size(10)
-                .font(style::font_semibold())
-                .color(Color::WHITE)
-        )
-        .padding(Padding::from([3, 9]))
-        .style(style::glass_pill(accent)),
-    ]
-    .padding(10)
-    .align_y(Alignment::Center);
-
-    let bottom_overlay = row![
-        container(
-            text(&entry.resolution)
-                .size(10)
-                .font(style::font_medium())
-                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.90))
-        )
-        .padding(Padding::from([3, 8]))
-        .style(style::glass_pill(Color::WHITE)),
-        Space::with_width(Length::Fill),
-    ]
-    .padding(10);
-
-    let media_block = stack![
-        media_surface,
-        column![top_overlay, Space::with_height(Length::Fill), bottom_overlay]
-            .height(Length::Fixed(PREVIEW_H)),
-    ];
-
-    let title_str = truncate_chars(&entry.title, 36);
-    let author_str = truncate_chars(&entry.author, 42);
-    let btn_label = if is_busy {
-        "Downloading..."
-    } else if is_video {
-        "Download & Play"
-    } else {
-        "Download & Apply"
-    };
-
-    let footer = column![
-        text(title_str).size(14).font(style::font_semibold()),
-        text(author_str).size(11).style(style::muted_text),
-        Space::with_height(6),
+    let badge = container(
         row![
-            Space::with_width(Length::Fill),
-            button(text(btn_label).size(12).font(style::font_semibold()))
-                .padding(Padding::from([7, 15]))
-                .style(style::primary_button)
-                .on_press_maybe((!is_busy).then(|| Message::CatalogDownloadAndApply(entry.clone()))),
+            icon(
+                if is_video {
+                    IconKind::Play
+                } else {
+                    IconKind::Image
+                },
+                13.,
+                IconColor::Custom(Color::WHITE)
+            ),
+            text(&entry.resolution)
+                .size(11)
+                .font(style::font_semibold())
         ]
+        .spacing(6)
         .align_y(Alignment::Center),
-    ]
-    .spacing(3)
-    .padding(Padding::from([12, 14]));
+    )
+    .padding([5, 10])
+    .style(style::glass_label);
+    let media = stack![
+        rounded_top(media_surface, height, false),
+        container(badge).padding(12)
+    ];
+    let download = button(
+        text(if is_busy {
+            "Downloading…"
+        } else {
+            "Download & apply"
+        })
+        .size(12)
+        .font(style::font_semibold()),
+    )
+    .padding([8, 10])
+    .style(style::apply_button)
+    .on_press_maybe((!is_busy).then(|| Message::CatalogDownloadAndApply(entry.clone())));
+    let byline = if entry.author.is_empty() {
+        entry.provider.short_label().to_string()
+    } else {
+        format!("{}  ·  {}", entry.provider.short_label(), entry.author)
+    };
+    let footer = gallery::details(&entry.title, byline, &entry.author, download);
 
-    container(column![media_block, footer])
+    container(column![media, footer])
         .width(Length::Fill)
-        .clip(true)
-        .style(style::card(is_busy))
+        .style(style::media_card(is_busy))
         .into()
 }
